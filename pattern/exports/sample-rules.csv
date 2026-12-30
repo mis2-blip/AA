@@ -1,0 +1,13 @@
+rule_id,rule_name,type,dx_formula,dy_formula,XS_dx,XS_dy,S_dx,S_dy,M_dx,M_dy,L_dx,L_dy,XL_dx,XL_dy,XXL_dx,XXL_dy
+zero,Zero point (CF/CB waist),formula,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+cf_neck,Centre front neck,formula,0,back_length - neck / 6,0,-6.67,0,-3.33,0,0,0,2.5,0,5,0,7.5
+cb_neck,Centre back neck,formula,0,back_length,0,-10,0,-5,0,0,0,5,0,10,0,15
+hps,Neck / shoulder point,formula,neck / 6,back_length,-3.33,-10,-1.67,-5,0,0,2.5,5,5,10,7.5,15
+shoulder_tip,Shoulder tip,formula,shoulder / 2,back_length,-12,-10,-6,-5,0,0,6,5,12,10,18,15
+underarm,Armhole / side seam,formula,chest / 4,back_length - armhole_depth,-20,0,-10,0,0,0,15,-2,30,-4,45,-6
+side_waist,Side seam at waist,formula,waist / 4,0,-20,0,-10,0,0,0,15,0,30,0,45,0
+dart_leg,Waist dart leg,formula,waist / 8,0,-10,0,-5,0,0,0,7.5,0,15,0,22.5,0
+dart_apex,Waist dart apex,formula,waist / 8,(back_length - armhole_depth) / 2,-10,0,-5,0,0,0,7.5,-1,15,-2,22.5,-3
+sleeve_cap,Sleeve cap top,formula,0,armhole_depth * 0.6,0,-6,0,-3,0,0,0,4.2,0,8.4,0,12.6
+sleeve_underarm,Sleeve underarm,formula,bicep / 2,0,-20,0,-10,0,0,0,12.5,0,25,0,37.5,0
+sleeve_wrist,Sleeve wrist (table rule),table,,,-8,4,-4,2,0,0,4,-2,8,-4,12,-6
