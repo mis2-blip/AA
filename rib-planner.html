@@ -1,0 +1,510 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Rib Planner: layer length with gap-fitted ribs</title>
+<!--
+  Rib Planner: one self-contained page (no libraries, no server).
+
+  What it does
+    1. Packs the MAIN pieces (front, back, sleeves ...) across the fabric width.
+    2. Fits the RIB pieces (neck rib, cuff, hem band ...) into the empty gaps the
+       main pieces leave. Ribs that find no gap go at the end of the layer.
+    3. Reports the layer length, fabric consumption, efficiency and how much
+       length the gap-fitting saved.
+
+  Code sections
+    1 STATE      patterns, sizes, settings
+    2 GEOMETRY   piece outlines, rotation, row profiles
+    3 NESTING    gap-aware packing (mains first, then ribs)
+    4 METRICS    length, consumption, efficiency, savings
+    5 RENDERING  canvas drawing
+    6 UI         forms, tables, buttons
+
+  All lengths are millimetres inside the code; the unit toggle only changes
+  what is shown and typed.
+-->
+<style>
+  :root { --bg:#0f1318; --panel:#161b22; --line:#2a323d; --text:#dfe5ec; --dim:#8a95a5; --main:#60a5fa; --gap:#34d399; --end:#fbbf24; --bad:#f87171; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.45 system-ui, "Segoe UI", sans-serif; }
+  header { padding:10px 16px; border-bottom:1px solid var(--line); display:flex; align-items:center; gap:14px; flex-wrap:wrap; }
+  header h1 { font-size:16px; margin:0; }
+  header .sub { color:var(--dim); font-size:12px; }
+  .wrap { display:grid; grid-template-columns:400px 1fr; min-height:calc(100vh - 46px); }
+  aside { border-right:1px solid var(--line); padding:12px 14px; overflow:auto; }
+  main { padding:12px 16px; overflow:hidden; }
+  h2 { font-size:11px; letter-spacing:.08em; text-transform:uppercase; color:var(--dim); margin:16px 0 6px; }
+  h2:first-child { margin-top:0; }
+  label.row { display:flex; align-items:center; justify-content:space-between; gap:8px; margin:5px 0; }
+  input, select, button { font:inherit; color:var(--text); background:#0f1318; border:1px solid var(--line); border-radius:5px; padding:4px 7px; }
+  input[type=number], input.num { width:84px; text-align:right; }
+  input[type=checkbox] { width:auto; }
+  button { cursor:pointer; background:#1d242e; }
+  button:hover { border-color:#4b5665; }
+  button.primary { background:#2563eb; border-color:#2563eb; font-weight:600; }
+  button.x { padding:1px 7px; color:var(--dim); }
+  table { border-collapse:collapse; width:100%; }
+  th, td { border:1px solid var(--line); padding:4px 6px; text-align:right; }
+  th:first-child, td:first-child { text-align:left; }
+  th { background:#1a2029; font-weight:600; font-size:12px; }
+  aside table input { width:100%; min-width:0; padding:3px 4px; }
+  aside table td { padding:2px; }
+  aside table select { width:100%; padding:3px 2px; }
+  .badge { display:inline-block; font-size:10px; font-weight:700; padding:1px 6px; border-radius:9px; margin-right:6px; }
+  .badge.main { background:#1e3a5f; color:var(--main); }
+  .badge.rib { background:#12382c; color:var(--gap); }
+  .btns { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
+  .tiles { display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:10px; }
+  .tile { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px 12px; }
+  .tile span { color:var(--dim); font-size:12px; display:block; }
+  .tile strong { font-size:22px; display:block; margin:2px 0; }
+  .tile small { color:var(--dim); }
+  .tile.big strong { color:var(--gap); }
+  .msg { margin:10px 0; padding:8px 10px; border-radius:6px; border:1px solid var(--line); background:var(--panel); }
+  .msg.bad { border-color:var(--bad); color:#fecaca; }
+  .scroll { overflow-x:auto; border:1px solid var(--line); border-radius:8px; background:#10141a; margin:12px 0 6px; }
+  canvas { display:block; }
+  .legend { display:flex; gap:16px; flex-wrap:wrap; color:var(--dim); font-size:12px; margin-bottom:12px; }
+  .legend i { display:inline-block; width:12px; height:12px; border-radius:2px; margin-right:5px; vertical-align:-1px; }
+  .hint { color:var(--dim); font-size:12px; margin:4px 0; }
+  td.ok { color:var(--gap); } td.bad { color:var(--bad); font-weight:700; }
+  details summary { cursor:pointer; color:var(--dim); font-size:12px; margin:8px 0 4px; }
+  @media (max-width: 900px) { .wrap { grid-template-columns:1fr; } aside { border-right:0; border-bottom:1px solid var(--line); } .tiles { grid-template-columns:repeat(2, minmax(0,1fr)); } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Rib Planner</h1>
+  <span class="sub">Layer length and fabric consumption, with rib pieces fitted into the empty gaps</span>
+</header>
+<div class="wrap">
+  <aside id="side"></aside>
+  <main>
+    <div class="tiles" id="tiles"></div>
+    <div id="msgs"></div>
+    <div class="scroll"><canvas id="cv" height="320"></canvas></div>
+    <div class="legend">
+      <span><i style="background:#3b82f6"></i>Main pieces (shade = size)</span>
+      <span><i style="background:#34d399"></i>Rib fitted into a gap</span>
+      <span><i style="background:#fbbf24"></i>Rib placed at the end (extra length)</span>
+      <span><i style="background:#f87171"></i>Line: end of main pieces</span>
+    </div>
+    <h2>Ordered vs placed</h2>
+    <div id="summary"></div>
+  </main>
+</div>
+
+<script>
+'use strict';
+/* ============================== 1 STATE ============================== */
+const SIZES = ['XS', 'S', 'M', 'L', 'XL', 'XXL'];
+const BASE = 2; // index of M: piece sizes are typed for M and scaled per size step
+
+/** Sample patterns. Length runs along the layer (grain), width across the fabric. mm, size M. */
+const PATTERNS = {
+  tee: { label: 'T-Shirt / Crewneck', main: [
+      { name: 'Front', shape: 'body', l: 740, w: 530, per: 1 }, { name: 'Back', shape: 'body', l: 760, w: 530, per: 1 }, { name: 'Sleeve', shape: 'sleeve', l: 250, w: 400, per: 2 }],
+    rib: [{ name: 'Neck rib', l: 45, w: 450, per: 1 }] },
+  polo: { label: 'Polo / Raglan', main: [
+      { name: 'Front', shape: 'body', l: 720, w: 540, per: 1 }, { name: 'Back', shape: 'body', l: 740, w: 540, per: 1 }, { name: 'Raglan sleeve', shape: 'sleeve', l: 520, w: 430, per: 2 }, { name: 'Placket', shape: 'rect', l: 200, w: 70, per: 2 }],
+    rib: [{ name: 'Collar rib', l: 85, w: 420, per: 1 }, { name: 'Cuff rib', l: 35, w: 320, per: 2 }] },
+  hoodie: { label: 'Sweatshirt / Hoodie', main: [
+      { name: 'Front', shape: 'body', l: 680, w: 580, per: 1 }, { name: 'Back', shape: 'body', l: 700, w: 580, per: 1 }, { name: 'Sleeve', shape: 'sleeve', l: 600, w: 460, per: 2 }, { name: 'Hood', shape: 'rect', l: 380, w: 300, per: 2 }, { name: 'Pocket', shape: 'rect', l: 220, w: 420, per: 1 }],
+    rib: [{ name: 'Cuff rib', l: 80, w: 220, per: 2 }, { name: 'Hem rib', l: 80, w: 1000, per: 1 }] },
+  custom: { label: 'Custom pattern', main: [{ name: 'Panel', shape: 'rect', l: 500, w: 400, per: 1 }], rib: [{ name: 'Rib', l: 50, w: 400, per: 1 }] },
+};
+const SAMPLE_RATIO = { XS: 0, S: 2, M: 4, L: 4, XL: 2, XXL: 0 };
+
+const state = {
+  unit: 'in',            // 'in' (inch / yard) or 'cm' (cm / metre)
+  pattern: 'tee',
+  main: [], rib: [],     // editable copies of the pattern's pieces
+  qty: { ...SAMPLE_RATIO },
+  ribQty: {},            // manual override: ribQty[ribIndex][size] = pieces (blank = auto)
+  width: 1524,           // fabric width
+  gap: 5.08,             // blade gap between pieces and to the edges
+  endAllow: 25.4,        // allowance added to the marker at the layer ends
+  maxLen: 0,             // max table length, 0 = no limit
+  plies: 1,
+  step: 4,               // size step, % per size from M
+  oneWay: false,         // one-way nap: main pieces may not turn 180°
+  ribTurn: true,         // ribs may turn 90° to fit a gap
+  result: null,
+};
+function loadPattern(key) {
+  state.pattern = key;
+  state.main = PATTERNS[key].main.map((p) => ({ ...p }));
+  state.rib = PATTERNS[key].rib.map((p) => ({ ...p }));
+  state.ribQty = {};
+}
+
+/* Units: typed values are inch or cm; totals are shown in yard or metre. */
+const K = () => (state.unit === 'in' ? 25.4 : 10);
+const toMm = (v) => v * K();
+const show = (mm) => +(mm / K()).toFixed(state.unit === 'in' ? 2 : 1);
+const fmt = (mm) => `${(mm / K()).toFixed(state.unit === 'in' ? 2 : 1)} ${state.unit}`;
+const bulk = (mm) => (state.unit === 'in' ? `${(mm / 914.4).toFixed(2)} yd` : `${(mm / 1000).toFixed(2)} m`);
+const area = (mm2) => (state.unit === 'in' ? `${(mm2 / 836127.36).toFixed(2)} sq yd` : `${(mm2 / 1e6).toFixed(2)} m²`);
+
+/* ============================== 2 GEOMETRY ============================== */
+/** Outline of a piece, l along X (layer length), w along Y (fabric width). */
+function outline(shape, l, w) {
+  if (shape === 'body') {
+    // Body lying on its side: hem at x = 0, shoulders at x = l, armholes scooped out of both sides.
+    const a = l * 0.72, d = w * 0.09, n = w * 0.16;
+    return [[0, 0], [a, 0], [a + (l - a) * 0.35, d * 0.9], [l - (l - a) * 0.2, d], [l, d + w * 0.05], [l, w / 2 - n], [l - l * 0.05, w / 2], [l, w / 2 + n],
+      [l, w - d - w * 0.05], [l - (l - a) * 0.2, w - d], [a + (l - a) * 0.35, w - d * 0.9], [a, w], [0, w]].map(([x, y]) => ({ x, y }));
+  }
+  if (shape === 'sleeve') {
+    // Sleeve: cuff at x = 0, cap at x = l.
+    const t = w * 0.14, c = l * 0.62;
+    return [[0, t], [c, 0], [c + (l - c) * 0.55, w * 0.2], [l, w / 2], [c + (l - c) * 0.55, w * 0.8], [c, w], [0, w - t]].map(([x, y]) => ({ x, y }));
+  }
+  return [{ x: 0, y: 0 }, { x: l, y: 0 }, { x: l, y: w }, { x: 0, y: w }];
+}
+function polyArea(p) { let a = 0; for (let i = 0; i < p.length; i++) { const q = p[(i + 1) % p.length]; a += p[i].x * q.y - q.x * p[i].y; } return Math.abs(a) / 2; }
+/** Turn by 0 / 90 / 180 / 270 and move the bounding box back to the origin. */
+function rotate(poly, rot) {
+  const f = rot === 90 ? (p) => ({ x: -p.y, y: p.x }) : rot === 180 ? (p) => ({ x: -p.x, y: -p.y }) : rot === 270 ? (p) => ({ x: p.y, y: -p.x }) : (p) => p;
+  const q = poly.map(f);
+  const mx = Math.min(...q.map((p) => p.x)), my = Math.min(...q.map((p) => p.y));
+  return q.map((p) => ({ x: p.x - mx, y: p.y - my }));
+}
+/**
+ * Row profile: the fabric width is cut into thin rows; per row the piece's
+ * left-most and right-most X, grown by half the blade gap on every side.
+ */
+function profile(poly, rot, res, half) {
+  const h = Math.max(...poly.map((p) => p.y));
+  const rows = Math.max(1, Math.ceil(h / res - 1e-9));
+  const lo = new Float64Array(rows).fill(Infinity), hi = new Float64Array(rows).fill(-Infinity);
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i], b = poly[(i + 1) % poly.length];
+    const y0 = Math.min(a.y, b.y), y1 = Math.max(a.y, b.y);
+    const r0 = Math.min(rows - 1, Math.max(0, Math.floor(y0 / res))), r1 = Math.min(rows - 1, Math.max(0, Math.floor(y1 / res - 1e-9)));
+    for (let r = r0; r <= r1; r++) {
+      const at = (y) => (a.y === b.y ? a.x : a.x + ((y - a.y) / (b.y - a.y)) * (b.x - a.x));
+      const ya = Math.max(y0, r * res), yb = Math.min(y1, (r + 1) * res);
+      const xa = a.y === b.y ? Math.min(a.x, b.x) : Math.min(at(ya), at(yb));
+      const xb = a.y === b.y ? Math.max(a.x, b.x) : Math.max(at(ya), at(yb));
+      if (xa < lo[r]) lo[r] = xa;
+      if (xb > hi[r]) hi[r] = xb;
+    }
+  }
+  const pad = half > 0 ? Math.ceil(half / res) : 0, n = rows + 2 * pad;
+  const left = new Float64Array(n).fill(Infinity), right = new Float64Array(n).fill(-Infinity);
+  let maxRight = -Infinity;
+  for (let r = 0; r < n; r++) {
+    for (let k = Math.max(0, r - 2 * pad); k <= Math.min(rows - 1, r); k++) { if (lo[k] < left[r]) left[r] = lo[k]; if (hi[k] > right[r]) right[r] = hi[k]; }
+    left[r] -= half; right[r] += half;
+    if (right[r] > maxRight) maxRight = right[r];
+  }
+  return { rot, poly, pad, left, right, maxRight, n };
+}
+
+/* ============================== 3 NESTING ============================== */
+/** Every piece to cut, from the pattern, the size quantities and the rib overrides. */
+function buildPieces() {
+  const out = [];
+  const scale = (i) => 1 + ((i - BASE) * state.step) / 100;
+  SIZES.forEach((size, si) => {
+    const g = Math.max(0, Math.floor(state.qty[size] || 0));
+    const k = scale(si);
+    state.main.forEach((p, pi) => {
+      for (let c = 0; c < g * p.per; c++) out.push({ kind: 'main', key: `m${pi}`, name: p.name, size, si, poly: outline(p.shape, p.l * k, p.w * k) });
+    });
+    state.rib.forEach((p, pi) => {
+      const manual = state.ribQty[pi] && state.ribQty[pi][size];
+      const count = manual !== undefined && manual !== '' ? Math.max(0, Math.floor(manual)) : g * p.per;
+      for (let c = 0; c < count; c++) out.push({ kind: 'rib', key: `r${pi}`, name: p.name, size, si, poly: outline('rect', p.l * k, p.w * k) });
+    });
+  });
+  out.forEach((p, i) => { p.id = i; p.area = polyArea(p.poly); });
+  return out;
+}
+
+/**
+ * Gap-aware packer. Each row of the fabric keeps a list of free gaps
+ * [start, end]; the last gap is open-ended. A piece is slid to the left-most
+ * position where every one of its rows fits inside one gap, at every row
+ * offset and allowed turn, and the position that ends soonest wins. Because
+ * gaps behind earlier pieces stay in the list, later pieces (the ribs) drop
+ * into them.
+ */
+function makeBed(nRows, inset) {
+  const gS = [], gE = [];
+  for (let r = 0; r < nRows; r++) { gS.push([inset]); gE.push([Infinity]); }
+  return { gS, gE, nRows };
+}
+function slide(bed, pr, row, limit) {
+  let x = -Infinity;
+  for (let r = 0; r < pr.n; r++) x = Math.max(x, bed.gS[row + r][0] - pr.left[r]);
+  for (;;) {
+    if (x + pr.maxRight >= limit - 1e-6) return Infinity;
+    let moved = false;
+    for (let r = 0; r < pr.n; r++) {
+      const s = bed.gS[row + r], e = bed.gE[row + r];
+      for (let i = 0; i < s.length; i++) {
+        if (e[i] - pr.right[r] < x - 1e-6) continue;          // this gap ends before the piece does
+        const nx = Math.max(x, s[i] - pr.left[r]);
+        if (nx + pr.right[r] <= e[i] + 1e-6) { if (nx > x + 1e-6) { x = nx; moved = true; } break; }
+      }
+    }
+    if (!moved) return x;
+  }
+}
+/** Place one piece; returns its placement or null if it would pass `maxEnd`. */
+function place(bed, piece, profiles, maxEnd, inset, res) {
+  let best = null, bEnd = Infinity;
+  for (const pr of profiles) {
+    for (let row = 0; row + pr.n <= bed.nRows; row++) {
+      const x = slide(bed, pr, row, bEnd);
+      if (x === Infinity) continue;
+      bEnd = x + pr.maxRight; best = { pr, x, row };
+    }
+  }
+  if (!best || bEnd > maxEnd + 1e-6) return null;
+  const { pr, x, row } = best;
+  for (let r = 0; r < pr.n; r++) {                             // cut the piece out of the free gaps
+    const s = bed.gS[row + r], e = bed.gE[row + r], a = x + pr.left[r], b = x + pr.right[r];
+    for (let i = 0; i < s.length; i++) {
+      if (e[i] < b - 1e-6) continue;
+      const ge = e[i], keepL = a - s[i] >= 3, keepR = ge - b >= 3;
+      if (keepL && keepR) { e[i] = a; s.splice(i + 1, 0, b); e.splice(i + 1, 0, ge); }
+      else if (keepL) e[i] = a; else if (keepR) s[i] = b; else { s.splice(i, 1); e.splice(i, 1); }
+      break;
+    }
+  }
+  const oy = inset + (row + pr.pad) * res;
+  const poly = pr.poly.map((p) => ({ x: p.x + x, y: p.y + oy }));
+  return { piece, rot: pr.rot, poly, minX: Math.min(...poly.map((p) => p.x)), maxX: Math.max(...poly.map((p) => p.x)), minY: Math.min(...poly.map((p) => p.y)), maxY: Math.max(...poly.map((p) => p.y)) };
+}
+
+/** Full run: mains first (several orders tried), then ribs into the gaps. */
+function optimize() {
+  const pieces = buildPieces();
+  const half = state.gap / 2, inset = state.gap - half;      // real pieces keep the full gap to the fabric edge
+  const usable = state.width - 2 * inset;
+  const res = Math.max(1, usable / 170), nRows = Math.floor(usable / res + 1e-9);
+  const maxEnd = state.maxLen > 0 ? state.maxLen - state.endAllow - state.gap + half : Infinity;
+  const mainRots = state.oneWay ? [0] : [0, 180];
+  const ribRots = state.ribTurn ? [0, 90] : [0];
+  const cache = new Map();
+  const profilesOf = (p) => {
+    const key = `${p.key}|${p.size}`;
+    if (!cache.has(key)) cache.set(key, (p.kind === 'rib' ? ribRots : mainRots).map((rot) => profile(rotate(p.poly, rot), rot, res, half)).filter((pr) => pr.n <= nRows));
+    return cache.get(key);
+  };
+  const tooWide = pieces.filter((p) => profilesOf(p).length === 0);
+  const mains = pieces.filter((p) => p.kind === 'main' && profilesOf(p).length), ribs = pieces.filter((p) => p.kind === 'rib' && profilesOf(p).length);
+  const ext = (p) => ({ w: Math.max(...p.poly.map((q) => q.x)), h: Math.max(...p.poly.map((q) => q.y)) });
+
+  // Orders for the main pieces: big first, tall first, big mixed with small, and shuffled variants.
+  const byArea = [...mains].sort((a, b) => b.area - a.area);
+  const orders = [byArea, [...mains].sort((a, b) => ext(b).h - ext(a).h || b.area - a.area)];
+  const bodies = byArea.filter((p) => ext(p).h > usable / 3), rest = byArea.filter((p) => ext(p).h <= usable / 3), mixed = [];
+  for (let i = 0, j = bodies.length - 1; i <= j; i++, j--) { mixed.push(bodies[i]); if (j > i) mixed.push(bodies[j]); }
+  orders.push([...mixed, ...rest]);
+  let seed = 7; const rand = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+  while (orders.length < 12) orders.push(byArea.map((p) => ({ p, k: p.area * (0.55 + rand() * 0.9) })).sort((a, b) => b.k - a.k).map((e) => e.p));
+  const ribOrder = [...ribs].sort((a, b) => b.area - a.area);
+
+  // Ribs on their own, packed as one block: what they cost when no gap is used.
+  let ribBlock = 0;
+  { const bed = makeBed(nRows, inset); for (const p of ribOrder) { const pl = place(bed, p, profilesOf(p), Infinity, inset, res); if (pl) ribBlock = Math.max(ribBlock, pl.maxX); } }
+
+  let best = null;
+  for (const order of orders) {
+    const bed = makeBed(nRows, inset), placed = [], lost = [];
+    for (const p of order) { const pl = place(bed, p, profilesOf(p), maxEnd, inset, res); if (pl) placed.push(pl); else lost.push(p); }
+    const mainEnd = placed.reduce((m, p) => Math.max(m, p.maxX), 0);
+    for (const p of ribOrder) {
+      const pl = place(bed, p, profilesOf(p), maxEnd, inset, res);
+      if (pl) { pl.inGap = pl.maxX <= mainEnd + 1e-6; placed.push(pl); } else lost.push(p);
+    }
+    const end = placed.reduce((m, p) => Math.max(m, p.maxX), 0);
+    const run = { placed, lost, mainEnd, end };
+    if (!best || lost.length < best.lost.length || (lost.length === best.lost.length && end < best.end - 1e-6)) best = run;
+  }
+  state.result = { ...best, pieces, tooWide, ribBlock, lost: [...best.lost, ...tooWide] };
+}
+
+/* ============================== 4 METRICS ============================== */
+function metrics() {
+  const r = state.result;
+  const marker = r.placed.length ? r.end + state.gap : 0;             // last piece plus the edge gap
+  const layer = marker ? marker + state.endAllow : 0;                 // recommended layer length
+  const pieceArea = r.placed.reduce((a, p) => a + p.piece.area, 0);
+  const layerArea = layer * state.width;
+  const ribsPlaced = r.placed.filter((p) => p.piece.kind === 'rib');
+  const inGap = ribsPlaced.filter((p) => p.inGap).length;
+  // Without gap fitting the ribs sit as one block after the main pieces.
+  const noGapLayer = r.placed.length ? r.mainEnd + (ribsPlaced.length ? r.ribBlock : 0) + state.gap + state.endAllow : 0;
+  const garments = SIZES.reduce((a, s) => a + Math.max(0, Math.floor(state.qty[s] || 0)), 0);
+  return { marker, layer, pieceArea, layerArea, eff: layerArea ? pieceArea / layerArea : 0, ribs: ribsPlaced.length, inGap, atEnd: ribsPlaced.length - inGap,
+    saved: r.lost.length ? 0 : Math.max(0, noGapLayer - layer), noGapLayer, // no fair comparison when pieces were left out garments, total: layer * Math.max(1, state.plies), extra: Math.max(0, r.end - r.mainEnd) };
+}
+
+/* ============================== 5 RENDERING ============================== */
+const MAIN_SHADES = ['#93c5fd', '#60a5fa', '#3b82f6', '#2563eb', '#6366f1', '#8b5cf6']; // one blue family, darker = larger size
+function draw() {
+  const cv = document.getElementById('cv'), r = state.result, m = metrics();
+  const H = 300, top = 26, s = (H - top - 8) / state.width;           // px per mm: the fabric width fills the height
+  const L = Math.max(m.layer, state.maxLen || 0, 500);
+  const W = Math.max(600, Math.ceil(L * s) + 24), dpr = window.devicePixelRatio || 1;
+  cv.width = W * dpr; cv.height = H * dpr; cv.style.width = W + 'px'; cv.style.height = H + 'px';
+  const g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
+  const X = (mm) => 12 + mm * s, Y = (mm) => top + (state.width - mm) * s;
+  // Fabric bed and the layer actually needed.
+  g.fillStyle = '#0c1015'; g.fillRect(X(0), top, L * s, state.width * s);
+  g.fillStyle = '#171c24'; g.fillRect(X(0), top, m.layer * s, state.width * s);
+  g.strokeStyle = '#3a4352'; g.strokeRect(X(0), top, L * s, state.width * s);
+  // Ruler along the length.
+  const stepMm = state.unit === 'in' ? 25.4 * (L > 5000 ? 20 : 10) : (L > 5000 ? 500 : 250);
+  g.fillStyle = '#8a95a5'; g.strokeStyle = '#3a4352'; g.font = '10px system-ui'; g.textAlign = 'center';
+  for (let x = 0; x <= L; x += stepMm) { g.beginPath(); g.moveTo(X(x), top - 6); g.lineTo(X(x), top); g.stroke(); g.fillText(String(Math.round(x / K())), X(x), top - 9); }
+  g.textAlign = 'left'; g.fillText(state.unit, X(L) - 14, 10);
+  // Pieces.
+  for (const p of r.placed) {
+    const rib = p.piece.kind === 'rib';
+    const col = rib ? (p.inGap ? '#34d399' : '#fbbf24') : MAIN_SHADES[p.piece.si];
+    g.beginPath(); p.poly.forEach((q, i) => (i ? g.lineTo(X(q.x), Y(q.y)) : g.moveTo(X(q.x), Y(q.y)))); g.closePath();
+    g.fillStyle = col + (rib ? 'cc' : '55'); g.fill(); g.strokeStyle = col; g.lineWidth = 1; g.stroke();
+    const w = (p.maxX - p.minX) * s, h = (p.maxY - p.minY) * s;
+    if (!rib && w > 44 && h > 24) { g.fillStyle = '#dfe5ec'; g.textAlign = 'center'; g.font = '10px system-ui'; g.fillText(p.piece.name, X((p.minX + p.maxX) / 2), Y((p.minY + p.maxY) / 2) - 1); g.font = 'bold 11px system-ui'; g.fillText(p.piece.size, X((p.minX + p.maxX) / 2), Y((p.minY + p.maxY) / 2) + 11); }
+  }
+  // End of the main pieces, layer end, table limit.
+  const vline = (mm, col, text) => { g.strokeStyle = col; g.setLineDash([5, 4]); g.beginPath(); g.moveTo(X(mm), top); g.lineTo(X(mm), top + state.width * s); g.stroke(); g.setLineDash([]); g.fillStyle = col; g.textAlign = 'right'; g.font = '10px system-ui'; g.fillText(text, X(mm) - 3, H - 2 - 0); };
+  if (r.placed.length && m.atEnd) vline(r.mainEnd, '#f87171', 'main pieces end');
+  if (state.maxLen > 0) vline(state.maxLen, '#f87171', 'table limit');
+}
+
+/* ============================== 6 UI ============================== */
+const $ = (id) => document.getElementById(id);
+const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+function renderSide() {
+  const u = state.unit;
+  const num = (id, mm, title) => `<input class="num" id="${id}" value="${show(mm)}" title="${title || ''}" inputmode="decimal" />`;
+  const pieceRows = (list, kind) => list.map((p, i) => `<tr>
+      <td><input data-k="${kind}" data-i="${i}" data-f="name" value="${esc(p.name)}" /></td>
+      ${kind === 'main' ? `<td><select data-k="main" data-i="${i}" data-f="shape">${['body', 'sleeve', 'rect'].map((sh) => `<option ${p.shape === sh ? 'selected' : ''}>${sh}</option>`).join('')}</select></td>` : ''}
+      <td><input data-k="${kind}" data-i="${i}" data-f="l" value="${show(p.l)}" /></td>
+      <td><input data-k="${kind}" data-i="${i}" data-f="w" value="${show(p.w)}" /></td>
+      <td><input data-k="${kind}" data-i="${i}" data-f="per" value="${p.per}" /></td>
+      <td><button class="x" data-del="${kind}" data-i="${i}" title="Remove">×</button></td></tr>`).join('');
+  $('side').innerHTML = `
+    <h2>1. Pattern</h2>
+    <label class="row">Pattern <select id="pattern">${Object.entries(PATTERNS).map(([k, v]) => `<option value="${k}" ${state.pattern === k ? 'selected' : ''}>${v.label}</option>`).join('')}</select></label>
+    <label class="row">Unit <select id="unit"><option value="in" ${u === 'in' ? 'selected' : ''}>inch / yard</option><option value="cm" ${u === 'cm' ? 'selected' : ''}>cm / metre</option></select></label>
+
+    <h2>2. Garments per size</h2>
+    <table><tr>${SIZES.map((s) => `<th style="text-align:center">${s}</th>`).join('')}</tr>
+      <tr>${SIZES.map((s) => `<td><input data-qty="${s}" value="${state.qty[s] || 0}" inputmode="numeric" /></td>`).join('')}</tr></table>
+    <p class="hint">Pieces per size = garments × "per garment" below.</p>
+
+    <h2><span class="badge main">MAIN</span>Main pieces (size M, ${u})</h2>
+    <table><tr><th>Name</th><th>Shape</th><th>Length</th><th>Width</th><th>Per gmt</th><th></th></tr>${pieceRows(state.main, 'main')}</table>
+    <div class="btns" style="margin-top:6px"><button id="addMain">+ Main piece</button></div>
+
+    <h2><span class="badge rib">RIB</span>Rib pieces (size M, ${u})</h2>
+    <table><tr><th>Name</th><th>Length</th><th>Width</th><th>Per gmt</th><th></th></tr>${pieceRows(state.rib, 'rib')}</table>
+    <div class="btns" style="margin-top:6px"><button id="addRib">+ Rib piece</button></div>
+    <details><summary>Rib quantity by size (blank = automatic)</summary>
+      <table><tr><th>Rib</th>${SIZES.map((s) => `<th style="text-align:center">${s}</th>`).join('')}</tr>
+      ${state.rib.map((p, i) => `<tr><td>${esc(p.name)}</td>${SIZES.map((s) => `<td><input data-rq="${i}" data-s="${s}" placeholder="${Math.max(0, Math.floor(state.qty[s] || 0)) * p.per}" value="${(state.ribQty[i] && state.ribQty[i][s]) ?? ''}" /></td>`).join('')}</tr>`).join('')}</table>
+    </details>
+
+    <h2>3. Fabric and rules</h2>
+    <label class="row">Fabric width (${u}) ${num('width', state.width)}</label>
+    <label class="row">Gap between pieces (${u}) ${num('gap', state.gap, 'Blade gap, also kept to the fabric edges')}</label>
+    <label class="row">End allowance (${u}) ${num('endAllow', state.endAllow, 'Added to the marker length at the layer ends')}</label>
+    <label class="row">Max table length (${u}, 0 = none) ${num('maxLen', state.maxLen)}</label>
+    <label class="row">Plies (layers) <input class="num" id="plies" value="${state.plies}" /></label>
+    <label class="row">Size step (% per size) <input class="num" id="step" value="${state.step}" /></label>
+    <label class="row"><span><input type="checkbox" id="oneWay" ${state.oneWay ? 'checked' : ''} /> One-way nap (main pieces never turned 180°)</span></label>
+    <label class="row"><span><input type="checkbox" id="ribTurn" ${state.ribTurn ? 'checked' : ''} /> Ribs may turn 90° to fit a gap</span></label>
+    <p class="hint">Main pieces always keep their grain along the layer length.</p>
+
+    <div class="btns">
+      <button class="primary" id="run">Run / Optimize layer</button>
+      <button id="sample">Load sample size ratio</button>
+      <button id="reset">Reset</button>
+    </div>`;
+}
+
+function renderOut() {
+  const r = state.result, m = metrics();
+  const pieces = r.placed.length;
+  $('tiles').innerHTML = `
+    <div class="tile big"><span>Recommended layer length</span><strong>${bulk(m.layer)}</strong><small>${fmt(m.layer)} · marker ${fmt(m.marker)} + ${fmt(state.endAllow)} ends</small></div>
+    <div class="tile"><span>Fabric consumption</span><strong>${bulk(m.total)}</strong><small>${state.plies > 1 ? `${state.plies} plies · ` : ''}${m.garments ? `${fmt(m.layer / m.garments)} per garment` : 'no garments'}${pieces ? ` · ${fmt(m.layer / pieces)} per piece` : ''}</small></div>
+    <div class="tile"><span>Efficiency / wastage</span><strong>${(m.eff * 100).toFixed(1)}% / ${((1 - m.eff) * 100).toFixed(1)}%</strong><small>width ${fmt(state.width)} · layer area ${area(m.layerArea)}</small></div>
+    <div class="tile"><span>Ribs fitted into gaps</span><strong>${m.inGap} of ${m.ribs}</strong><small>${m.atEnd ? `${m.atEnd} at the end: +${fmt(m.extra)}` : m.ribs ? 'no extra length for ribs' : 'no rib pieces'} · saved ${fmt(m.saved)}${m.noGapLayer ? ` (${((m.saved / m.noGapLayer) * 100).toFixed(1)}%)` : ''}</small></div>`;
+
+  const msgs = [];
+  if (r.tooWide.length) msgs.push(`<div class="msg bad">${r.tooWide.length} piece(s) are wider than the fabric and cannot be placed: ${esc([...new Set(r.tooWide.map((p) => `${p.name} ${p.size}`))].join(', '))}.</div>`);
+  const over = r.lost.length - r.tooWide.length;
+  if (over > 0) msgs.push(`<div class="msg bad">${over} piece(s) do not fit inside the max table length of ${fmt(state.maxLen)}. They are listed as "not placed" below.</div>`);
+  if (!pieces && !r.lost.length) msgs.push('<div class="msg">Enter garment quantities, then press Run / Optimize layer.</div>');
+  if (m.ribs && !r.lost.length) msgs.push(`<div class="msg">Without gap fitting the ribs would sit in a block after the main pieces: layer ${fmt(m.noGapLayer)}. With gap fitting: ${fmt(m.layer)}. Saved ${fmt(m.saved)} per ply${state.plies > 1 ? `, ${bulk(m.saved * state.plies)} in total` : ''}.</div>`);
+  $('msgs').innerHTML = msgs.join('');
+
+  // Ordered vs placed, per piece type and size.
+  const rows = [...state.main.map((p, i) => ({ key: `m${i}`, name: p.name, kind: 'main' })), ...state.rib.map((p, i) => ({ key: `r${i}`, name: p.name, kind: 'rib' }))];
+  const count = (list, key, size) => list.filter((p) => (p.piece || p).key === key && (p.piece || p).size === size).length;
+  const used = SIZES.filter((s) => r.pieces.some((p) => p.size === s));
+  $('summary').innerHTML = `<table><tr><th>Piece</th>${used.map((s) => `<th>${s}</th>`).join('')}<th>Ordered</th><th>Placed</th><th>Not placed</th><th>Ribs in gaps / at end</th></tr>
+    ${rows.map((row) => {
+      const ord = r.pieces.filter((p) => p.key === row.key).length, pl = r.placed.filter((p) => p.piece.key === row.key);
+      const gapN = pl.filter((p) => p.inGap).length;
+      return `<tr><td><span class="badge ${row.kind}">${row.kind.toUpperCase()}</span>${esc(row.name)}</td>
+        ${used.map((s) => { const o = count(r.pieces, row.key, s), p = count(r.placed, row.key, s); return `<td class="${p < o ? 'bad' : ''}">${p} / ${o}</td>`; }).join('')}
+        <td>${ord}</td><td>${pl.length}</td><td class="${ord - pl.length ? 'bad' : 'ok'}">${ord - pl.length}</td><td>${row.kind === 'rib' ? `${gapN} / ${pl.length - gapN}` : ''}</td></tr>`;
+    }).join('')}
+    <tr><th>Total</th>${used.map(() => '<th></th>').join('')}<th>${r.pieces.length}</th><th>${r.placed.length}</th><th>${r.pieces.length - r.placed.length}</th><th>${m.inGap} / ${m.atEnd}</th></tr></table>
+    <p class="hint">Each size cell shows placed / ordered.</p>`;
+  draw();
+}
+
+function run() { optimize(); renderOut(); }
+function readNumber(el, fallback) { const v = parseFloat(String(el.value).replace(',', '.')); return Number.isFinite(v) && v >= 0 ? v : fallback; }
+
+/* One listener for the whole side panel: every change re-runs the layer. */
+$('side').addEventListener('change', (ev) => {
+  const t = ev.target, d = t.dataset;
+  if (t.id === 'pattern') { loadPattern(t.value); renderSide(); }
+  else if (t.id === 'unit') { state.unit = t.value; renderSide(); }
+  else if (d.qty) { state.qty[d.qty] = Math.floor(readNumber(t, 0)); renderSide(); }
+  else if (d.k) {
+    const p = state[d.k][+d.i];
+    if (d.f === 'name' || d.f === 'shape') p[d.f] = t.value;
+    else if (d.f === 'per') p.per = Math.max(0, Math.floor(readNumber(t, p.per)));
+    else p[d.f] = Math.max(1, toMm(readNumber(t, show(p[d.f]))));
+    renderSide();
+  }
+  else if (d.rq !== undefined) { (state.ribQty[d.rq] = state.ribQty[d.rq] || {})[d.s] = t.value.trim() === '' ? '' : Math.floor(readNumber(t, 0)); }
+  else if (['width', 'gap', 'endAllow', 'maxLen'].includes(t.id)) state[t.id] = toMm(readNumber(t, show(state[t.id])));
+  else if (t.id === 'plies') state.plies = Math.max(1, Math.floor(readNumber(t, 1)));
+  else if (t.id === 'step') state.step = Math.min(15, readNumber(t, 4));
+  else if (t.id === 'oneWay' || t.id === 'ribTurn') state[t.id] = t.checked;
+  run();
+});
+$('side').addEventListener('click', (ev) => {
+  const t = ev.target, d = t.dataset;
+  if (t.id === 'run') run();
+  else if (t.id === 'sample') { state.qty = { ...SAMPLE_RATIO }; state.ribQty = {}; renderSide(); run(); }
+  else if (t.id === 'reset') { loadPattern(state.pattern); SIZES.forEach((s) => (state.qty[s] = 0)); renderSide(); run(); }
+  else if (t.id === 'addMain') { state.main.push({ name: 'New piece', shape: 'rect', l: 300, w: 200, per: 1 }); renderSide(); run(); }
+  else if (t.id === 'addRib') { state.rib.push({ name: 'New rib', l: 50, w: 300, per: 1 }); renderSide(); run(); }
+  else if (d.del) { state[d.del].splice(+d.i, 1); if (d.del === 'rib') state.ribQty = {}; renderSide(); run(); }
+});
+
+loadPattern('tee');
+renderSide();
+run();
+</script>
+</body>
+</html>
