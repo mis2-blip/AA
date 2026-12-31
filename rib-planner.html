@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Rib Planner: layer length with gap-fitted ribs</title>
+<title>Rib Planner: layer length, rib gap-fit and shortage adjustment</title>
 <!--
   Rib Planner: one self-contained page (no libraries, no server).
 
@@ -11,6 +11,8 @@
     1. Packs the MAIN pieces (front, back, sleeves ...) across the fabric width.
     2. Fits the RIB pieces (neck rib, cuff, hem band ...) into the empty gaps the
        main pieces leave. Ribs that find no gap go at the end of the layer.
+    2b. If the available fabric is shorter than the request needs, takes
+       garments off (by ratio or by pattern) until what is left fits.
     3. Reports the layer length, fabric consumption, efficiency and how much
        length the gap-fitting saved.
 
@@ -62,6 +64,8 @@
   .tile strong { font-size:22px; display:block; margin:2px 0; }
   .tile small { color:var(--dim); }
   .tile.big strong { color:var(--gap); }
+  .tile.warn { border-color:var(--bad); } .tile.warn strong { color:var(--bad); }
+  .tile strong { font-size:20px; }
   .msg { margin:10px 0; padding:8px 10px; border-radius:6px; border:1px solid var(--line); background:var(--panel); }
   .msg.bad { border-color:var(--bad); color:#fecaca; }
   .scroll { overflow-x:auto; border:1px solid var(--line); border-radius:8px; background:#10141a; margin:12px 0 6px; }
@@ -77,7 +81,7 @@
 <body>
 <header>
   <h1>Rib Planner</h1>
-  <span class="sub">Layer length and fabric consumption, with rib pieces fitted into the empty gaps</span>
+  <span class="sub">Layer length and consumption, ribs fitted into empty gaps, and automatic cut-back when fabric is short</span>
 </header>
 <div class="wrap">
   <aside id="side"></aside>
@@ -91,7 +95,7 @@
       <span><i style="background:#fbbf24"></i>Rib placed at the end (extra length)</span>
       <span><i style="background:#f87171"></i>Line: end of main pieces</span>
     </div>
-    <h2>Ordered vs placed</h2>
+    <h2>Requested vs final cut, by size</h2>
     <div id="summary"></div>
   </main>
 </div>
@@ -126,7 +130,12 @@ const state = {
   width: 1524,           // fabric width
   gap: 5.08,             // blade gap between pieces and to the edges
   endAllow: 25.4,        // allowance added to the marker at the layer ends
-  maxLen: 0,             // max table length, 0 = no limit
+  maxLen: 0,             // available fabric length (longest layer), 0 = no limit
+  ratio: {},             // size ratio weights for "adjust by ratio"; blank = the quantities
+  shortMode: 'ratio',    // when fabric is short: 'ratio' or 'pattern'
+  shortRule: 'largest',  // pattern mode: 'largest', 'smallest' or 'priority'
+  shortSpread: 'drain',  // pattern mode: 'drain' one size then the next, or 'even' (one from each in turn)
+  priority: '',          // pattern mode, priority order typed by the user
   plies: 1,
   step: 4,               // size step, % per size from M
   oneWay: false,         // one-way nap: main pieces may not turn 180°
@@ -205,19 +214,31 @@ function profile(poly, rot, res, half) {
 }
 
 /* ============================== 3 NESTING ============================== */
-/** Every piece to cut, from the pattern, the size quantities and the rib overrides. */
-function buildPieces() {
+/** Whole garments per size from the form (never negative). */
+function requested() {
+  const q = {};
+  SIZES.forEach((s) => (q[s] = Math.max(0, Math.floor(state.qty[s] || 0))));
+  return q;
+}
+/** Rib pieces of one type for one size. A manual figure shrinks in step when garments are cut back. */
+function ribCount(pi, size, g, req) {
+  const manual = state.ribQty[pi] && state.ribQty[pi][size];
+  if (manual === undefined || manual === '') return g * state.rib[pi].per;
+  const m = Math.max(0, Math.floor(manual));
+  return req[size] > 0 ? Math.min(m, Math.round((m * g) / req[size])) : m;
+}
+/** Every piece to cut for `qty` garments per size. */
+function buildPieces(qty, req) {
   const out = [];
   const scale = (i) => 1 + ((i - BASE) * state.step) / 100;
   SIZES.forEach((size, si) => {
-    const g = Math.max(0, Math.floor(state.qty[size] || 0));
+    const g = qty[size] || 0;
     const k = scale(si);
     state.main.forEach((p, pi) => {
       for (let c = 0; c < g * p.per; c++) out.push({ kind: 'main', key: `m${pi}`, name: p.name, size, si, poly: outline(p.shape, p.l * k, p.w * k) });
     });
     state.rib.forEach((p, pi) => {
-      const manual = state.ribQty[pi] && state.ribQty[pi][size];
-      const count = manual !== undefined && manual !== '' ? Math.max(0, Math.floor(manual)) : g * p.per;
+      const count = ribCount(pi, size, g, req);
       for (let c = 0; c < count; c++) out.push({ kind: 'rib', key: `r${pi}`, name: p.name, size, si, poly: outline('rect', p.l * k, p.w * k) });
     });
   });
@@ -282,13 +303,17 @@ function place(bed, piece, profiles, maxEnd, inset, res) {
   return { piece, rot: pr.rot, poly, minX: Math.min(...poly.map((p) => p.x)), maxX: Math.max(...poly.map((p) => p.x)), minY: Math.min(...poly.map((p) => p.y)), maxY: Math.max(...poly.map((p) => p.y)) };
 }
 
-/** Full run: mains first (several orders tried), then ribs into the gaps. */
-function optimize() {
-  const pieces = buildPieces();
+/**
+ * One packing run for `qty` garments per size: mains first (several orders
+ * tried), then ribs into the gaps. `limit` is the fabric length the layer may
+ * use (Infinity = no limit); pieces that would pass it are returned in `lost`.
+ */
+function pack(qty, req, tries, limit) {
+  const pieces = buildPieces(qty, req);
   const half = state.gap / 2, inset = state.gap - half;      // real pieces keep the full gap to the fabric edge
   const usable = state.width - 2 * inset;
-  const res = Math.max(1, usable / 170), nRows = Math.floor(usable / res + 1e-9);
-  const maxEnd = state.maxLen > 0 ? state.maxLen - state.endAllow - state.gap + half : Infinity;
+  const res = Math.max(1, usable / 170), nRows = Math.max(0, Math.floor(usable / res + 1e-9));
+  const maxEnd = limit - state.endAllow - state.gap + half;
   const mainRots = state.oneWay ? [0] : [0, 180];
   const ribRots = state.ribTurn ? [0, 90] : [0];
   const cache = new Map();
@@ -308,7 +333,7 @@ function optimize() {
   for (let i = 0, j = bodies.length - 1; i <= j; i++, j--) { mixed.push(bodies[i]); if (j > i) mixed.push(bodies[j]); }
   orders.push([...mixed, ...rest]);
   let seed = 7; const rand = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
-  while (orders.length < 12) orders.push(byArea.map((p) => ({ p, k: p.area * (0.55 + rand() * 0.9) })).sort((a, b) => b.k - a.k).map((e) => e.p));
+  while (orders.length < tries) orders.push(byArea.map((p) => ({ p, k: p.area * (0.55 + rand() * 0.9) })).sort((a, b) => b.k - a.k).map((e) => e.p));
   const ribOrder = [...ribs].sort((a, b) => b.area - a.area);
 
   // Ribs on their own, packed as one block: what they cost when no gap is used.
@@ -316,7 +341,7 @@ function optimize() {
   { const bed = makeBed(nRows, inset); for (const p of ribOrder) { const pl = place(bed, p, profilesOf(p), Infinity, inset, res); if (pl) ribBlock = Math.max(ribBlock, pl.maxX); } }
 
   let best = null;
-  for (const order of orders) {
+  for (const order of orders.slice(0, Math.max(1, tries))) {
     const bed = makeBed(nRows, inset), placed = [], lost = [];
     for (const p of order) { const pl = place(bed, p, profilesOf(p), maxEnd, inset, res); if (pl) placed.push(pl); else lost.push(p); }
     const mainEnd = placed.reduce((m, p) => Math.max(m, p.maxX), 0);
@@ -328,23 +353,92 @@ function optimize() {
     const run = { placed, lost, mainEnd, end };
     if (!best || lost.length < best.lost.length || (lost.length === best.lost.length && end < best.end - 1e-6)) best = run;
   }
-  state.result = { ...best, pieces, tooWide, ribBlock, lost: [...best.lost, ...tooWide] };
+  return { ...best, pieces, tooWide, ribBlock, overflow: best.lost.length, lost: [...best.lost, ...tooWide], qty };
+}
+
+/* ---- Shortage adjustment: which garments to take off when the fabric is too short ---- */
+
+/**
+ * "Adjust by ratio": `total` garments shared out by the ratio weights (blank
+ * weight = the requested quantity), never more than requested per size.
+ * Each garment goes to the size that is furthest behind its share.
+ */
+function byRatio(req, total) {
+  const w = {}, out = {};
+  SIZES.forEach((s) => { const r = Math.max(0, parseFloat(state.ratio[s]) || 0); w[s] = req[s] > 0 ? (r > 0 ? r : req[s]) : 0; out[s] = 0; });
+  for (let n = 0; n < total; n++) {
+    let pick = null, top = -1;
+    for (const s of SIZES) { if (out[s] >= req[s] || w[s] <= 0) continue; const score = w[s] / (out[s] + 0.5); if (score > top) { top = score; pick = s; } }
+    if (!pick) break;
+    out[pick]++;
+  }
+  return out;
+}
+/** Size order used by "Adjust by pattern": the first size in the list loses garments first. */
+function deductionOrder() {
+  if (state.shortRule === 'smallest') return [...SIZES];
+  if (state.shortRule === 'priority') {
+    const typed = String(state.priority || '').toUpperCase().split(/[\s,;>]+/).filter((s) => SIZES.includes(s));
+    return [...new Set([...typed, ...[...SIZES].reverse()])];
+  }
+  return [...SIZES].reverse();
+}
+/**
+ * "Adjust by pattern": take `minus` garments off, following the size order.
+ * `even` = one garment per size in turn; otherwise a size is emptied before the next is touched.
+ */
+function byPattern(req, minus) {
+  const out = { ...req }, order = deductionOrder();
+  let left = minus;
+  if (state.shortSpread === 'even') {
+    while (left > 0 && order.some((s) => out[s] > 0)) for (const s of order) { if (left > 0 && out[s] > 0) { out[s]--; left--; } }
+  } else for (const s of order) { const d = Math.min(out[s], left); out[s] -= d; left -= d; }
+  return out;
+}
+
+/**
+ * Full run. 1) Pack the whole request with no length limit: that is the fabric
+ * it needs. 2) If fabric is limited and the request does not fit, take garments
+ * off (by ratio or by pattern) until everything that is left fits, and re-pack.
+ * Nothing is ever placed past the available length.
+ */
+function optimize() {
+  const req = requested();
+  const total = SIZES.reduce((a, s) => a + req[s], 0);
+  const limit = state.maxLen > 0 ? state.maxLen : Infinity;
+  const free = pack(req, req, 12, Infinity);                       // what the full request needs
+  const need = free.placed.length ? free.end + state.gap + state.endAllow : 0;
+  let result = free, minus = 0, shortage = false;
+  if (limit < Infinity && need > limit + 1e-6) {
+    shortage = true;
+    const cut = (k) => (state.shortMode === 'pattern' ? byPattern(req, k) : byRatio(req, total - k));
+    const fits = (k, tries) => { const r = pack(cut(k), req, tries, limit); return r.overflow === 0 ? r : null; };
+    // Fewest garments to take off: binary search with a quick pack, then confirm with a full one.
+    let lo = 1, hi = total;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (fits(mid, 5)) hi = mid; else lo = mid + 1; }
+    minus = lo;
+    let r = fits(minus, 12);
+    while (!r && minus < total) r = fits(++minus, 12);
+    if (minus > 1) { const better = fits(minus - 1, 12); if (better) { r = better; minus--; } }  // a full pack sometimes saves one garment
+    result = r || pack(cut(total), req, 1, limit);
+  }
+  state.result = { ...result, req, total, need, limit, shortage, minus: shortage ? minus : 0, requestedPieces: free.pieces };
 }
 
 /* ============================== 4 METRICS ============================== */
 function metrics() {
   const r = state.result;
   const marker = r.placed.length ? r.end + state.gap : 0;             // last piece plus the edge gap
-  const layer = marker ? marker + state.endAllow : 0;                 // recommended layer length
+  const layer = marker ? marker + state.endAllow : 0;                 // final layer length
   const pieceArea = r.placed.reduce((a, p) => a + p.piece.area, 0);
   const layerArea = layer * state.width;
   const ribsPlaced = r.placed.filter((p) => p.piece.kind === 'rib');
   const inGap = ribsPlaced.filter((p) => p.inGap).length;
   // Without gap fitting the ribs sit as one block after the main pieces.
   const noGapLayer = r.placed.length ? r.mainEnd + (ribsPlaced.length ? r.ribBlock : 0) + state.gap + state.endAllow : 0;
-  const garments = SIZES.reduce((a, s) => a + Math.max(0, Math.floor(state.qty[s] || 0)), 0);
+  const garments = SIZES.reduce((a, s) => a + (r.qty[s] || 0), 0);
   return { marker, layer, pieceArea, layerArea, eff: layerArea ? pieceArea / layerArea : 0, ribs: ribsPlaced.length, inGap, atEnd: ribsPlaced.length - inGap,
-    saved: r.lost.length ? 0 : Math.max(0, noGapLayer - layer), noGapLayer, // no fair comparison when pieces were left out garments, total: layer * Math.max(1, state.plies), extra: Math.max(0, r.end - r.mainEnd) };
+    saved: r.lost.length ? 0 : Math.max(0, noGapLayer - layer), noGapLayer, garments, total: layer * Math.max(1, state.plies), extra: Math.max(0, r.end - r.mainEnd) };
 }
 
 /* ============================== 5 RENDERING ============================== */
@@ -378,7 +472,7 @@ function draw() {
   // End of the main pieces, layer end, table limit.
   const vline = (mm, col, text) => { g.strokeStyle = col; g.setLineDash([5, 4]); g.beginPath(); g.moveTo(X(mm), top); g.lineTo(X(mm), top + state.width * s); g.stroke(); g.setLineDash([]); g.fillStyle = col; g.textAlign = 'right'; g.font = '10px system-ui'; g.fillText(text, X(mm) - 3, H - 2 - 0); };
   if (r.placed.length && m.atEnd) vline(r.mainEnd, '#f87171', 'main pieces end');
-  if (state.maxLen > 0) vline(state.maxLen, '#f87171', 'table limit');
+  if (state.maxLen > 0) vline(state.maxLen, '#f87171', 'available fabric ends');
 }
 
 /* ============================== 6 UI ============================== */
@@ -388,6 +482,7 @@ const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&l
 function renderSide() {
   const u = state.unit;
   const num = (id, mm, title) => `<input class="num" id="${id}" value="${show(mm)}" title="${title || ''}" inputmode="decimal" />`;
+  const sel = (id, opts, cur) => `<select id="${id}">${opts.map(([v, t]) => `<option value="${v}" ${cur === v ? 'selected' : ''}>${t}</option>`).join('')}</select>`;
   const pieceRows = (list, kind) => list.map((p, i) => `<tr>
       <td><input data-k="${kind}" data-i="${i}" data-f="name" value="${esc(p.name)}" /></td>
       ${kind === 'main' ? `<td><select data-k="main" data-i="${i}" data-f="shape">${['body', 'sleeve', 'rect'].map((sh) => `<option ${p.shape === sh ? 'selected' : ''}>${sh}</option>`).join('')}</select></td>` : ''}
@@ -398,12 +493,22 @@ function renderSide() {
   $('side').innerHTML = `
     <h2>1. Pattern</h2>
     <label class="row">Pattern <select id="pattern">${Object.entries(PATTERNS).map(([k, v]) => `<option value="${k}" ${state.pattern === k ? 'selected' : ''}>${v.label}</option>`).join('')}</select></label>
-    <label class="row">Unit <select id="unit"><option value="in" ${u === 'in' ? 'selected' : ''}>inch / yard</option><option value="cm" ${u === 'cm' ? 'selected' : ''}>cm / metre</option></select></label>
+    <label class="row">Unit ${sel('unit', [['in', 'inch / yard'], ['cm', 'cm / metre']], u)}</label>
 
     <h2>2. Garments per size</h2>
-    <table><tr>${SIZES.map((s) => `<th style="text-align:center">${s}</th>`).join('')}</tr>
-      <tr>${SIZES.map((s) => `<td><input data-qty="${s}" value="${state.qty[s] || 0}" inputmode="numeric" /></td>`).join('')}</tr></table>
-    <p class="hint">Pieces per size = garments × "per garment" below.</p>
+    <table><tr><th></th>${SIZES.map((s) => `<th style="text-align:center">${s}</th>`).join('')}</tr>
+      <tr><td>Qty</td>${SIZES.map((s) => `<td><input data-qty="${s}" value="${state.qty[s] || 0}" inputmode="numeric" /></td>`).join('')}</tr>
+      <tr><td title="Used only when fabric is short and you adjust by ratio. Blank = same as the quantities.">Ratio</td>${SIZES.map((s) => `<td><input data-ratio="${s}" value="${state.ratio[s] ?? ''}" placeholder="${state.qty[s] || 0}" inputmode="decimal" /></td>`).join('')}</tr></table>
+    <p class="hint">Pieces per size = garments × "per garment" below. Ratio (e.g. 1 : 2 : 2 : 1) is the size balance to keep when fabric is short; blank = the quantities themselves.</p>
+
+    <h2>3. Available fabric and shortage</h2>
+    <label class="row">Available fabric length (${u}, 0 = no limit) ${num('maxLen', state.maxLen, 'The longest layer you can lay: table length or fabric on hand')}</label>
+    <label class="row">If fabric is short ${sel('shortMode', [['ratio', 'Adjust by ratio'], ['pattern', 'Adjust by pattern']], state.shortMode)}</label>
+    ${state.shortMode === 'pattern' ? `
+      <label class="row">Take garments off ${sel('shortRule', [['largest', 'Largest size first'], ['smallest', 'Smallest size first'], ['priority', 'My priority order']], state.shortRule)}</label>
+      ${state.shortRule === 'priority' ? `<label class="row">Priority (first loses first) <input id="priority" value="${esc(state.priority)}" placeholder="XL, S, L, M" style="width:150px" /></label>` : ''}
+      <label class="row">How ${sel('shortSpread', [['drain', 'Empty one size, then the next'], ['even', 'One from each size in turn']], state.shortSpread)}</label>` : ''}
+    <p class="hint">${state.shortMode === 'ratio' ? 'By ratio: every size is cut back in proportion, so the size balance stays close to the ratio.' : 'By pattern: garments are taken off in the size order you choose. Rib pieces follow their garments.'}</p>
 
     <h2><span class="badge main">MAIN</span>Main pieces (size M, ${u})</h2>
     <table><tr><th>Name</th><th>Shape</th><th>Length</th><th>Width</th><th>Per gmt</th><th></th></tr>${pieceRows(state.main, 'main')}</table>
@@ -417,11 +522,10 @@ function renderSide() {
       ${state.rib.map((p, i) => `<tr><td>${esc(p.name)}</td>${SIZES.map((s) => `<td><input data-rq="${i}" data-s="${s}" placeholder="${Math.max(0, Math.floor(state.qty[s] || 0)) * p.per}" value="${(state.ribQty[i] && state.ribQty[i][s]) ?? ''}" /></td>`).join('')}</tr>`).join('')}</table>
     </details>
 
-    <h2>3. Fabric and rules</h2>
+    <h2>4. Fabric and rules</h2>
     <label class="row">Fabric width (${u}) ${num('width', state.width)}</label>
     <label class="row">Gap between pieces (${u}) ${num('gap', state.gap, 'Blade gap, also kept to the fabric edges')}</label>
     <label class="row">End allowance (${u}) ${num('endAllow', state.endAllow, 'Added to the marker length at the layer ends')}</label>
-    <label class="row">Max table length (${u}, 0 = none) ${num('maxLen', state.maxLen)}</label>
     <label class="row">Plies (layers) <input class="num" id="plies" value="${state.plies}" /></label>
     <label class="row">Size step (% per size) <input class="num" id="step" value="${state.step}" /></label>
     <label class="row"><span><input type="checkbox" id="oneWay" ${state.oneWay ? 'checked' : ''} /> One-way nap (main pieces never turned 180°)</span></label>
@@ -429,43 +533,52 @@ function renderSide() {
     <p class="hint">Main pieces always keep their grain along the layer length.</p>
 
     <div class="btns">
-      <button class="primary" id="run">Run / Optimize layer</button>
-      <button id="sample">Load sample size ratio</button>
+      <button class="primary" id="run">Run / Recalculate</button>
+      <button id="shortTest" title="Sets the available fabric to 80% of what the full request needs, so you can see the adjustment">Simulate fabric shortage</button>
+      <button id="sample">Load sample</button>
       <button id="reset">Reset</button>
     </div>`;
 }
 
 function renderOut() {
   const r = state.result, m = metrics();
-  const pieces = r.placed.length;
+  const reqPieces = r.requestedPieces.length, cutPieces = r.placed.length;
+  const limited = r.limit < Infinity;
   $('tiles').innerHTML = `
-    <div class="tile big"><span>Recommended layer length</span><strong>${bulk(m.layer)}</strong><small>${fmt(m.layer)} · marker ${fmt(m.marker)} + ${fmt(state.endAllow)} ends</small></div>
-    <div class="tile"><span>Fabric consumption</span><strong>${bulk(m.total)}</strong><small>${state.plies > 1 ? `${state.plies} plies · ` : ''}${m.garments ? `${fmt(m.layer / m.garments)} per garment` : 'no garments'}${pieces ? ` · ${fmt(m.layer / pieces)} per piece` : ''}</small></div>
-    <div class="tile"><span>Efficiency / wastage</span><strong>${(m.eff * 100).toFixed(1)}% / ${((1 - m.eff) * 100).toFixed(1)}%</strong><small>width ${fmt(state.width)} · layer area ${area(m.layerArea)}</small></div>
-    <div class="tile"><span>Ribs fitted into gaps</span><strong>${m.inGap} of ${m.ribs}</strong><small>${m.atEnd ? `${m.atEnd} at the end: +${fmt(m.extra)}` : m.ribs ? 'no extra length for ribs' : 'no rib pieces'} · saved ${fmt(m.saved)}${m.noGapLayer ? ` (${((m.saved / m.noGapLayer) * 100).toFixed(1)}%)` : ''}</small></div>`;
+    <div class="tile big"><span>Final layer length${limited ? ' / available' : ''}</span><strong>${fmt(m.layer)}${limited ? ` / ${fmt(r.limit)}` : ''}</strong><small>${bulk(m.layer)} · ${limited ? `${fmt(Math.max(0, r.limit - m.layer))} spare` : 'no length limit'} · full request needs ${fmt(r.need)}</small></div>
+    <div class="tile ${r.shortage ? 'warn' : ''}"><span>Pieces: cut / requested</span><strong>${cutPieces} / ${reqPieces}</strong><small>${reqPieces - cutPieces ? `minus ${reqPieces - cutPieces} pieces (${r.total - m.garments} of ${r.total} garments)` : 'nothing taken off'}</small></div>
+    <div class="tile"><span>Fabric consumption</span><strong>${bulk(m.total)}</strong><small>${state.plies > 1 ? `${state.plies} plies · ` : ''}${m.garments ? `${fmt(m.layer / m.garments)} per garment` : 'no garments'}${cutPieces ? ` · ${fmt(m.layer / cutPieces)} per piece` : ''}</small></div>
+    <div class="tile"><span>Utilization / wastage</span><strong>${(m.eff * 100).toFixed(1)}% / ${((1 - m.eff) * 100).toFixed(1)}%</strong><small>ribs in gaps ${m.inGap} of ${m.ribs}${m.atEnd ? ` (${m.atEnd} at the end: +${fmt(m.extra)})` : ''}${m.saved > 0 ? ` · saved ${fmt(m.saved)}` : ''}</small></div>`;
 
   const msgs = [];
   if (r.tooWide.length) msgs.push(`<div class="msg bad">${r.tooWide.length} piece(s) are wider than the fabric and cannot be placed: ${esc([...new Set(r.tooWide.map((p) => `${p.name} ${p.size}`))].join(', '))}.</div>`);
-  const over = r.lost.length - r.tooWide.length;
-  if (over > 0) msgs.push(`<div class="msg bad">${over} piece(s) do not fit inside the max table length of ${fmt(state.maxLen)}. They are listed as "not placed" below.</div>`);
-  if (!pieces && !r.lost.length) msgs.push('<div class="msg">Enter garment quantities, then press Run / Optimize layer.</div>');
+  if (r.shortage) {
+    const off = SIZES.filter((s) => r.req[s] - (r.qty[s] || 0) > 0).map((s) => `${s} −${r.req[s] - (r.qty[s] || 0)}`).join(', ');
+    msgs.push(`<div class="msg bad">Fabric is short: the full request needs ${fmt(r.need)}, available is ${fmt(r.limit)} (short by ${fmt(r.need - r.limit)}). Adjusted ${state.shortMode === 'ratio' ? 'by ratio' : 'by pattern'}: ${r.minus} garment(s) taken off (${off || 'none'}).${m.garments ? ' Everything left fits inside the available length.' : ''}</div>`);
+    if (m.garments === 0) msgs.push('<div class="msg bad">Not even one garment fits the available length.</div>');
+  } else if (limited && cutPieces) msgs.push(`<div class="msg">The full request fits: ${fmt(m.layer)} used of ${fmt(r.limit)} available.</div>`);
+  if (!cutPieces && !r.lost.length && !r.shortage) msgs.push('<div class="msg">Enter garment quantities, then press Run / Recalculate.</div>');
   if (m.ribs && !r.lost.length) msgs.push(`<div class="msg">Without gap fitting the ribs would sit in a block after the main pieces: layer ${fmt(m.noGapLayer)}. With gap fitting: ${fmt(m.layer)}. Saved ${fmt(m.saved)} per ply${state.plies > 1 ? `, ${bulk(m.saved * state.plies)} in total` : ''}.</div>`);
   $('msgs').innerHTML = msgs.join('');
 
-  // Ordered vs placed, per piece type and size.
+  // Table 1: by size. Requested, minus and final garments, and the pieces that go with them.
+  const used = SIZES.filter((s) => r.req[s] > 0);
+  const of = (list, kind, size) => list.filter((p) => (p.piece || p).kind === kind && (p.piece || p).size === size).length;
+  const sum = (f) => used.reduce((a, s) => a + f(s), 0);
+  const bySize = `<table><tr><th>Size</th><th>Requested qty</th><th>Minus qty</th><th>Final cut qty</th><th>Main pieces cut</th><th>Rib qty used</th><th>Ribs in gaps</th></tr>
+    ${used.map((s) => { const fin = r.qty[s] || 0, minus = r.req[s] - fin; return `<tr><td>${s}</td><td>${r.req[s]}</td><td class="${minus ? 'bad' : 'ok'}">${minus}</td><td>${fin}</td><td>${of(r.placed, 'main', s)}</td><td>${of(r.placed, 'rib', s)}</td><td>${r.placed.filter((p) => p.piece.kind === 'rib' && p.piece.size === s && p.inGap).length}</td></tr>`; }).join('')}
+    <tr><th>Total</th><th>${r.total}</th><th>${r.total - m.garments}</th><th>${m.garments}</th><th>${sum((s) => of(r.placed, 'main', s))}</th><th>${m.ribs}</th><th>${m.inGap}</th></tr></table>`;
+  // Table 2: by piece type.
   const rows = [...state.main.map((p, i) => ({ key: `m${i}`, name: p.name, kind: 'main' })), ...state.rib.map((p, i) => ({ key: `r${i}`, name: p.name, kind: 'rib' }))];
-  const count = (list, key, size) => list.filter((p) => (p.piece || p).key === key && (p.piece || p).size === size).length;
-  const used = SIZES.filter((s) => r.pieces.some((p) => p.size === s));
-  $('summary').innerHTML = `<table><tr><th>Piece</th>${used.map((s) => `<th>${s}</th>`).join('')}<th>Ordered</th><th>Placed</th><th>Not placed</th><th>Ribs in gaps / at end</th></tr>
+  const byPiece = `<table><tr><th>Piece</th><th>Requested qty</th><th>Minus qty</th><th>Final cut qty</th>${used.map((s) => `<th>${s}</th>`).join('')}</tr>
     ${rows.map((row) => {
-      const ord = r.pieces.filter((p) => p.key === row.key).length, pl = r.placed.filter((p) => p.piece.key === row.key);
-      const gapN = pl.filter((p) => p.inGap).length;
-      return `<tr><td><span class="badge ${row.kind}">${row.kind.toUpperCase()}</span>${esc(row.name)}</td>
-        ${used.map((s) => { const o = count(r.pieces, row.key, s), p = count(r.placed, row.key, s); return `<td class="${p < o ? 'bad' : ''}">${p} / ${o}</td>`; }).join('')}
-        <td>${ord}</td><td>${pl.length}</td><td class="${ord - pl.length ? 'bad' : 'ok'}">${ord - pl.length}</td><td>${row.kind === 'rib' ? `${gapN} / ${pl.length - gapN}` : ''}</td></tr>`;
+      const ord = r.requestedPieces.filter((p) => p.key === row.key), pl = r.placed.filter((p) => p.piece.key === row.key);
+      return `<tr><td><span class="badge ${row.kind}">${row.kind.toUpperCase()}</span>${esc(row.name)}</td><td>${ord.length}</td><td class="${ord.length - pl.length ? 'bad' : 'ok'}">${ord.length - pl.length}</td><td>${pl.length}</td>
+        ${used.map((s) => { const o = ord.filter((p) => p.size === s).length, c = pl.filter((p) => p.piece.size === s).length; return `<td class="${c < o ? 'bad' : ''}">${c} / ${o}</td>`; }).join('')}</tr>`;
     }).join('')}
-    <tr><th>Total</th>${used.map(() => '<th></th>').join('')}<th>${r.pieces.length}</th><th>${r.placed.length}</th><th>${r.pieces.length - r.placed.length}</th><th>${m.inGap} / ${m.atEnd}</th></tr></table>
-    <p class="hint">Each size cell shows placed / ordered.</p>`;
+    <tr><th>Total</th><th>${reqPieces}</th><th>${reqPieces - cutPieces}</th><th>${cutPieces}</th>${used.map(() => '<th></th>').join('')}</tr></table>
+    <p class="hint">Size columns show final cut / requested.</p>`;
+  $('summary').innerHTML = used.length ? `${bySize}<h2>By piece</h2>${byPiece}` : '<p class="hint">No quantities entered.</p>';
   draw();
 }
 
@@ -478,6 +591,7 @@ $('side').addEventListener('change', (ev) => {
   if (t.id === 'pattern') { loadPattern(t.value); renderSide(); }
   else if (t.id === 'unit') { state.unit = t.value; renderSide(); }
   else if (d.qty) { state.qty[d.qty] = Math.floor(readNumber(t, 0)); renderSide(); }
+  else if (d.ratio) { state.ratio[d.ratio] = t.value.trim() === '' ? '' : readNumber(t, 0); }
   else if (d.k) {
     const p = state[d.k][+d.i];
     if (d.f === 'name' || d.f === 'shape') p[d.f] = t.value;
@@ -490,13 +604,22 @@ $('side').addEventListener('change', (ev) => {
   else if (t.id === 'plies') state.plies = Math.max(1, Math.floor(readNumber(t, 1)));
   else if (t.id === 'step') state.step = Math.min(15, readNumber(t, 4));
   else if (t.id === 'oneWay' || t.id === 'ribTurn') state[t.id] = t.checked;
+  else if (['shortMode', 'shortRule', 'shortSpread'].includes(t.id)) { state[t.id] = t.value; renderSide(); }
+  else if (t.id === 'priority') state.priority = t.value;
   run();
 });
 $('side').addEventListener('click', (ev) => {
   const t = ev.target, d = t.dataset;
   if (t.id === 'run') run();
-  else if (t.id === 'sample') { state.qty = { ...SAMPLE_RATIO }; state.ribQty = {}; renderSide(); run(); }
-  else if (t.id === 'reset') { loadPattern(state.pattern); SIZES.forEach((s) => (state.qty[s] = 0)); renderSide(); run(); }
+  else if (t.id === 'shortTest') {
+    // Available fabric = 80% of what the full request needs, rounded down to a whole inch or cm.
+    state.maxLen = 0; optimize();
+    const unitMm = state.unit === 'in' ? 25.4 : 10;
+    state.maxLen = Math.max(unitMm, Math.floor((state.result.need * 0.8) / unitMm) * unitMm);
+    renderSide(); run();
+  }
+  else if (t.id === 'sample') { state.qty = { ...SAMPLE_RATIO }; state.ribQty = {}; state.ratio = {}; state.maxLen = 0; renderSide(); run(); }
+  else if (t.id === 'reset') { loadPattern(state.pattern); SIZES.forEach((s) => (state.qty[s] = 0)); state.ratio = {}; state.maxLen = 0; renderSide(); run(); }
   else if (t.id === 'addMain') { state.main.push({ name: 'New piece', shape: 'rect', l: 300, w: 200, per: 1 }); renderSide(); run(); }
   else if (t.id === 'addRib') { state.rib.push({ name: 'New rib', l: 50, w: 300, per: 1 }); renderSide(); run(); }
   else if (d.del) { state[d.del].splice(+d.i, 1); if (d.del === 'rib') state.ribQty = {}; renderSide(); run(); }
