@@ -1,0 +1,677 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Marker Maker — Auto-Nesting</title>
+<!--
+  Marker Maker: one self-contained file, no build step, no libraries.
+
+  Where things live in the script below:
+    1. STATE ............ fabric settings, piece types, size quantities, placed instances
+    2. GEOMETRY ......... shapes per size/rotation, polygon overlap test
+    3. NESTING .......... skyline (left-most profile) packing + multi-pass ordering  <-- the algorithm
+    4. METRICS .......... marker length, efficiency, wastage, per-size counts
+    5. RENDERING ........ canvas drawing: ruler, grid, fabric, pieces, warnings       <-- the canvas
+    6. INTERACTION ...... drag, rotate, zoom, pan, snap
+    7. UI PANELS ........ left panel forms and the top summary bar
+    8. IMPORT / EXPORT .. JSON, SVG, CSV
+
+  Units: everything is stored in millimetres. Only inputs and labels convert to inch or cm.
+  Axes: X runs along the fabric length (and the grain), Y runs across the fabric width.
+-->
+<style>
+  :root { --bg:#f4f5f7; --panel:#fff; --line:#dfe3e8; --text:#1c2430; --muted:#6b7686; --accent:#2563eb; --bad:#dc2626; --ok:#15803d; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { font: 13px/1.4 system-ui, "Segoe UI", sans-serif; color: var(--text); background: var(--bg); display: grid; grid-template-rows: auto 1fr; }
+  header { display: flex; align-items: center; gap: 18px; padding: 8px 14px; background: var(--panel); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  header h1 { font-size: 15px; margin: 0 6px 0 0; }
+  .stat { display: flex; flex-direction: column; min-width: 86px; }
+  .stat span { font-size: 11px; color: var(--muted); }
+  .stat b { font-size: 15px; }
+  .stat b.bad { color: var(--bad); } .stat b.good { color: var(--ok); }
+  .spacer { flex: 1; }
+  main { display: grid; grid-template-columns: 390px 1fr; min-height: 0; }
+  aside { background: var(--panel); border-right: 1px solid var(--line); overflow-y: auto; padding: 4px 14px 20px; }
+  aside h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 16px 0 8px; }
+  label.row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 5px 0; }
+  label.check { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
+  input[type=number], input[type=text], select, textarea { font: inherit; padding: 4px 6px; border: 1px solid var(--line); border-radius: 5px; background: #fff; color: var(--text); }
+  label.row input, label.row select { width: 110px; }
+  button { font: inherit; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: #fff; color: var(--text); cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button.mini { padding: 1px 7px; }
+  .btns { display: grid; gap: 6px; margin-top: 6px; }
+  .sizes { display: grid; grid-template-columns: repeat(6, 1fr); gap: 4px; }
+  .sizes label { display: flex; flex-direction: column; font-size: 11px; font-weight: 600; text-align: center; }
+  .sizes input { width: 100%; text-align: center; }
+  table { border-collapse: collapse; width: 100%; }
+  th { font-size: 10px; color: var(--muted); text-align: left; font-weight: 600; padding: 2px; }
+  td { padding: 2px; }
+  td input[type=text] { width: 62px; } td input[type=number] { width: 46px; } td select { width: 62px; } td.act { white-space: nowrap; }
+  .count { font-size: 11px; white-space: nowrap; } .count.short { color: var(--bad); font-weight: 600; }
+  .hint { color: var(--muted); font-size: 11px; margin: 4px 0; }
+  textarea { width: 100%; height: 46px; resize: vertical; }
+  #stage { position: relative; min-width: 0; min-height: 0; }
+  canvas { display: block; width: 100%; height: 100%; background: #e9ecf0; cursor: default; }
+  #tools { position: absolute; right: 12px; top: 10px; display: flex; gap: 6px; }
+  #msg { position: absolute; left: 44px; bottom: 10px; background: rgba(28,36,48,.85); color: #fff; padding: 5px 10px; border-radius: 6px; font-size: 12px; pointer-events: none; }
+  #msg.warn { background: var(--bad); }
+  @media (max-width: 820px) { main { grid-template-columns: 1fr; grid-template-rows: auto 60vh; } aside { border-right: 0; border-bottom: 1px solid var(--line); max-height: 45vh; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Marker Maker</h1>
+  <div class="stat"><span>Fabric width</span><b id="sWidth">–</b></div>
+  <div class="stat"><span>Marker length</span><b id="sLength">–</b></div>
+  <div class="stat"><span>Efficiency</span><b id="sEff">–</b></div>
+  <div class="stat"><span>Wastage</span><b id="sWaste">–</b></div>
+  <div class="stat"><span>Pieces placed</span><b id="sPlaced">–</b></div>
+  <div class="stat"><span>Per size (placed / ordered)</span><b id="sSizes" style="font-size:12px">–</b></div>
+  <div class="spacer"></div>
+  <button id="expJson" title="Settings, pieces and layout">Export JSON</button>
+  <button id="expSvg" title="Marker drawing">Export SVG</button>
+  <button id="expCsv" title="Cut sheet: one row per placed piece">Export CSV</button>
+</header>
+<main>
+  <aside>
+    <h2>Fabric settings</h2>
+    <label class="row">Unit <select id="unit"><option value="in">inch</option><option value="cm">cm</option></select></label>
+    <label class="row">Cuttable width <input type="number" id="width" step="any" min="0" /></label>
+    <label class="row" title="0 = no limit">Max marker length <input type="number" id="maxLen" step="any" min="0" /></label>
+    <label class="row" title="Clear space kept between pieces (blade allowance)">Gap between pieces <input type="number" id="gap" step="any" min="0" /></label>
+
+    <h2>Nesting rules</h2>
+    <label class="row">Allow rotation
+      <select id="rotation"><option value="none">None</option><option value="180">180°</option><option value="90">90° steps</option><option value="free">Free (15° steps)</option></select>
+    </label>
+    <label class="check" title="Pieces stay along the grain: only 0° and 180°"><input type="checkbox" id="grain" /> Lock grain line</label>
+    <label class="check" title="Nap, pile or one-way print: no upside-down pieces"><input type="checkbox" id="nap" /> One-way nap (no 180° flip)</label>
+    <label class="check"><input type="checkbox" id="snap" checked /> Snap to grid when dragging</label>
+
+    <h2>Order: garments per size</h2>
+    <div class="sizes" id="sizes"></div>
+    <label class="row" title="How much each size grows or shrinks from M">Size step <span><input type="number" id="grade" step="any" style="width:60px" /> %</span></label>
+
+    <h2>Pattern pieces (size M)</h2>
+    <label class="row">Style <input type="text" id="style" /></label>
+    <table>
+      <thead><tr><th>Piece</th><th>Shape</th><th>Length</th><th>Width</th><th>Per gmt</th><th>Placed</th></tr></thead>
+      <tbody id="pieces"></tbody>
+    </table>
+    <p class="hint">Length runs along the grain. "+" puts one more of that piece on the fabric; "×" removes the piece type.</p>
+    <div class="btns">
+      <button id="addPiece">Add rectangle piece</button>
+      <textarea id="poly" placeholder="Custom shape points, e.g. 0,0 30,0 30,12 22,18 0,18 (in the unit above)"></textarea>
+      <button id="addPoly">Add custom polygon</button>
+      <button id="importBtn">Import shapes (JSON or SVG)…</button>
+      <input type="file" id="importFile" accept=".json,.svg" hidden />
+    </div>
+
+    <h2>Actions</h2>
+    <div class="btns">
+      <button class="primary" id="nest">Auto-Nest / Pack</button>
+      <button id="clear">Clear layout</button>
+      <button id="sample">Load sample bulk order</button>
+    </div>
+    <p class="hint">On the fabric: drag a piece to move it, press <b>R</b> to rotate it, <b>Delete</b> to take it off. Scroll to zoom, drag the background to pan.</p>
+  </aside>
+  <div id="stage">
+    <canvas id="cv"></canvas>
+    <div id="tools"><button id="fit">Fit</button><button id="zin">+</button><button id="zout">−</button></div>
+    <div id="msg" hidden></div>
+  </div>
+</main>
+
+<script>
+'use strict';
+/* ============================== 1. STATE ============================== */
+const UNIT = { in: 25.4, cm: 10 };                       // mm per display unit
+const SIZES = ['XS', 'S', 'M', 'L', 'XL', 'XXL'];
+const SIZE_COLOR = { XS: '#7dd3fc', S: '#86efac', M: '#fde68a', L: '#fdba74', XL: '#f9a8d4', XXL: '#c4b5fd' };
+/** Preset outlines in a 0..1 box: x along the piece length (grain), y across. */
+const PRESETS = {
+  rect:   [[0,0],[1,0],[1,1],[0,1]],
+  body:   [[0,.04],[.66,0],[.7,.1],[.8,.16],[.97,.2],[1,.38],[.96,.5],[1,.62],[.97,.8],[.8,.84],[.7,.9],[.66,1],[0,.96]],
+  sleeve: [[0,.12],[.6,0],[.78,.2],[.95,.4],[1,.5],[.95,.6],[.78,.8],[.6,1],[0,.88]],
+  collar: [[0,0],[1,0],[.94,1],[.06,1]],
+  pocket: [[0,0],[.8,0],[1,.5],[.8,1],[0,1]],
+};
+const state = {
+  unit: 'in',
+  width: 60 * 25.4, maxLen: 0, gap: 3,
+  rotation: '180', grain: true, nap: false, snap: true,
+  style: 'STYLE-1', grade: 4,
+  qty: { XS: 0, S: 0, M: 0, L: 0, XL: 0, XXL: 0 },
+  /** Piece types at size M: {id, name, shape, L, W, per, pts?} (pts in mm for custom shapes). */
+  types: [],
+  /** One entry per physical piece: {id, type, size, placed, x, y, rot}. */
+  items: [],
+};
+let nextId = 1;
+let selected = null;
+const view = { s: 0.3, ox: 40, oy: 40 };                // px per mm, and the screen position of marker (0,0)
+
+/* ============================== 2. GEOMETRY ============================== */
+const sizeFactor = (size) => 1 + (state.grade / 100) * (SIZES.indexOf(size) - 2);
+const shapeCache = new Map();
+/** Outline of a piece type at a size and rotation, moved so its bounding box starts at (0,0). */
+function shapeOf(type, size, rot) {
+  const key = `${type.id}|${type.shape}|${type.L}|${type.W}|${size}|${rot}|${state.grade}`;
+  let s = shapeCache.get(key);
+  if (s) return s;
+  const f = sizeFactor(size);
+  const base = type.shape === 'custom' ? type.pts.map(([x, y]) => [x * type.L / type.L0, y * type.W / type.W0]) : PRESETS[type.shape].map(([x, y]) => [x * type.L, y * type.W]);
+  const a = rot * Math.PI / 180, c = Math.cos(a), sn = Math.sin(a);
+  let pts = base.map(([x, y]) => [(x * c - y * sn) * f, (x * sn + y * c) * f]);
+  const minX = Math.min(...pts.map((p) => p[0])), minY = Math.min(...pts.map((p) => p[1]));
+  pts = pts.map(([x, y]) => [x - minX, y - minY]);
+  s = { pts, w: Math.max(...pts.map((p) => p[0])), h: Math.max(...pts.map((p) => p[1])), area: Math.abs(polyArea(pts)) };
+  shapeCache.set(key, s);
+  return s;
+}
+function polyArea(pts) { let a = 0; for (let i = 0; i < pts.length; i++) { const p = pts[i], q = pts[(i + 1) % pts.length]; a += p[0] * q[1] - q[0] * p[1]; } return a / 2; }
+const typeOf = (it) => state.types.find((t) => t.id === it.type);
+const itemShape = (it) => shapeOf(typeOf(it), it.size, it.rot);
+const worldPts = (it) => itemShape(it).pts.map(([x, y]) => [x + it.x, y + it.y]);
+function pointInPoly(px, py, pts) {
+  let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const [xi, yi] = pts[i], [xj, yj] = pts[j];
+    if ((yi > py) !== (yj > py) && px < (xj - xi) * (py - yi) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+function segCross(a, b, c, d) {
+  const o = (p, q, r) => (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
+  const d1 = o(c, d, a), d2 = o(c, d, b), d3 = o(a, b, c), d4 = o(a, b, d);
+  return ((d1 > 0.01 && d2 < -0.01) || (d1 < -0.01 && d2 > 0.01)) && ((d3 > 0.01 && d4 < -0.01) || (d3 < -0.01 && d4 > 0.01));
+}
+/** True when two placed pieces really overlap (touching edges do not count). */
+function overlaps(a, b) {
+  const sa = itemShape(a), sb = itemShape(b);
+  if (a.x + sa.w <= b.x + 0.5 || b.x + sb.w <= a.x + 0.5 || a.y + sa.h <= b.y + 0.5 || b.y + sb.h <= a.y + 0.5) return false;
+  const pa = worldPts(a), pb = worldPts(b);
+  for (let i = 0; i < pa.length; i++) for (let j = 0; j < pb.length; j++) if (segCross(pa[i], pa[(i + 1) % pa.length], pb[j], pb[(j + 1) % pb.length])) return true;
+  const mid = (p) => [p.reduce((s, q) => s + q[0], 0) / p.length, p.reduce((s, q) => s + q[1], 0) / p.length];
+  const ma = mid(pa), mb = mid(pb);
+  return pointInPoly(ma[0], ma[1], pb) || pointInPoly(mb[0], mb[1], pa) || pointInPoly(pa[0][0], pa[0][1], pb) || pointInPoly(pb[0][0], pb[0][1], pa);
+}
+/** Rotations the rules allow. Grain lock keeps pieces along the grain; nap removes upside-down turns. */
+function allowedRotations() {
+  let r = { none: [0], '180': [0, 180], '90': [0, 90, 180, 270], free: Array.from({ length: 24 }, (_, i) => i * 15) }[state.rotation];
+  if (state.grain) r = r.filter((a) => a === 0 || a === 180);
+  if (state.nap) r = r.filter((a) => a < 90 || a > 270);
+  return r.length ? r : [0];
+}
+
+/* ============================== 3. NESTING ==============================
+   Skyline (left-most profile) packing.
+   - The fabric width is cut into thin rows. sky[row] = how far along the length that row is already used.
+   - A piece becomes a profile: for each row it covers, its left-most and right-most x.
+   - For every row offset and allowed rotation, the piece slides left until it touches the skyline;
+     the position that ends shortest wins. Curved and slanted edges interlock because the profile
+     follows the real outline, not the bounding box.
+   - The gap is kept by widening the profile by the gap in both directions.
+   - Several placement orders are tried (multi-pass); the shortest marker is kept.
+   Limit: a gap fully enclosed behind placed pieces is not refilled. */
+const profileCache = new Map();
+function profileOf(shape, key, rowH, pad) {
+  const k = `${key}|${rowH}|${pad}`;
+  let p = profileCache.get(k);
+  if (p) return p;
+  const rows = Math.max(1, Math.ceil(shape.h / rowH - 1e-9));
+  const L = new Float64Array(rows).fill(Infinity), R = new Float64Array(rows).fill(-Infinity);
+  const pts = shape.pts;
+  for (let i = 0; i < pts.length; i++) {
+    const [x1, y1] = pts[i], [x2, y2] = pts[(i + 1) % pts.length];
+    const lo = Math.min(y1, y2), hi = Math.max(y1, y2);
+    for (let r = Math.max(0, Math.floor(lo / rowH)); r <= Math.min(rows - 1, Math.floor(hi / rowH)); r++) {
+      const b0 = Math.max(lo, r * rowH), b1 = Math.min(hi, (r + 1) * rowH);
+      if (b0 > b1) continue;
+      const xa = y1 === y2 ? x1 : x1 + (x2 - x1) * (b0 - y1) / (y2 - y1), xb = y1 === y2 ? x2 : x1 + (x2 - x1) * (b1 - y1) / (y2 - y1);
+      L[r] = Math.min(L[r], xa, xb); R[r] = Math.max(R[r], xa, xb);
+    }
+  }
+  for (let r = 0; r < rows; r++) if (L[r] === Infinity) { L[r] = r ? L[r - 1] : 0; R[r] = r ? R[r - 1] : shape.w; }
+  // Widen by `pad` rows above and below, so neighbours in the next row keep the gap too.
+  const n = rows + 2 * pad, Ld = new Float64Array(n), Rd = new Float64Array(n);
+  for (let k2 = 0; k2 < n; k2++) {
+    let l = Infinity, rt = -Infinity;
+    for (let r = Math.max(0, k2 - 2 * pad); r <= Math.min(rows - 1, k2); r++) { l = Math.min(l, L[r]); rt = Math.max(rt, R[r]); }
+    Ld[k2] = l; Rd[k2] = rt;
+  }
+  p = { rows, Ld, Rd };
+  profileCache.set(k, p);
+  return p;
+}
+/** One packing pass over `order`. Returns {placed: [{it,x,y,rot}], unplaced: [it], length}. */
+function nestOnce(order, rots) {
+  const W = state.width, gap = state.gap, maxLen = state.maxLen;
+  const rowH = Math.max(2, W / 240);
+  const rows = Math.ceil(W / rowH), pad = gap > 0 ? Math.ceil(gap / rowH) : 0;
+  const sky = new Float64Array(rows);
+  const placed = [], unplaced = [];
+  let length = 0;
+  for (const it of order) {
+    const type = typeOf(it);
+    let best = null;
+    for (const rot of rots) {
+      const shape = shapeOf(type, it.size, rot);
+      if (shape.h > W + 1e-6) continue;
+      const prof = profileOf(shape, `${type.id}|${type.shape}|${type.L}|${type.W}|${it.size}|${rot}|${state.grade}`, rowH, pad);
+      const maxOff = Math.floor((W - shape.h) / rowH + 1e-9);
+      for (let off = 0; off <= maxOff; off++) {
+        let x = 0;
+        for (let k = 0; k < prof.rows + 2 * pad; k++) {
+          const rr = off - pad + k;
+          if (rr < 0 || rr >= rows) continue;
+          const need = sky[rr] - prof.Ld[k];
+          if (need > x) x = need;
+        }
+        const end = x + shape.w;
+        if (!best || end < best.end - 0.01 || (end < best.end + 0.01 && off < best.off)) best = { end, x, off, rot, prof, shape };
+      }
+    }
+    if (!best || (maxLen > 0 && best.end > maxLen + 1e-6)) { unplaced.push(it); continue; }
+    for (let k = 0; k < best.prof.rows + 2 * pad; k++) {
+      const rr = best.off - pad + k;
+      if (rr >= 0 && rr < rows) sky[rr] = Math.max(sky[rr], best.x + best.prof.Rd[k] + gap);
+    }
+    placed.push({ it, x: best.x, y: best.off * rowH, rot: best.rot });
+    length = Math.max(length, best.end);
+  }
+  return { placed, unplaced, length };
+}
+/** Multi-pass auto-nest. Yields to the browser between passes so the page never freezes. */
+async function autoNest() {
+  const items = state.items;
+  if (!items.length) return say('Add pieces and quantities first.', true);
+  const rots = allowedRotations();
+  const area = (it) => shapeOf(typeOf(it), it.size, 0).area, len = (it) => shapeOf(typeOf(it), it.size, 0).w, wid = (it) => shapeOf(typeOf(it), it.size, 0).h;
+  const orders = [
+    [...items].sort((a, b) => area(b) - area(a)),
+    [...items].sort((a, b) => wid(b) - wid(a) || len(b) - len(a)),
+    [...items].sort((a, b) => len(b) - len(a) || wid(b) - wid(a)),
+    // Garment by garment within a size: keeps a size together and often interlocks well.
+    [...items].sort((a, b) => SIZES.indexOf(b.size) - SIZES.indexOf(a.size) || area(b) - area(a)),
+  ];
+  // Big and small mixed: after each big piece come a few small ones, which drop into the room beside it.
+  for (const every of [2, 3, 5]) {
+    const sorted = [...orders[0]], big = sorted.splice(0, Math.ceil(sorted.length / (every + 1))), mix = [];
+    while (big.length || sorted.length) { if (big.length) mix.push(big.shift()); mix.push(...sorted.splice(0, every)); }
+    orders.push(mix);
+  }
+  // Garment by garment: every piece of one garment together, large sizes first.
+  const index = new Map(); const seen = {};
+  for (const it of items) { const k = it.type + '|' + it.size; seen[k] = (seen[k] || 0) + 1; index.set(it, Math.floor((seen[k] - 1) / (typeOf(it).per || 1))); }
+  orders.push([...items].sort((a, b) => SIZES.indexOf(b.size) - SIZES.indexOf(a.size) || index.get(a) - index.get(b) || area(b) - area(a)));
+  let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  const passes = items.length > 400 ? 8 : 14;
+  while (orders.length < passes) {   // big pieces first, with small random swaps
+    const o = [...orders[0]];
+    for (let i = 0; i < o.length - 1; i++) if (rnd() < 0.3) { const j = Math.min(o.length - 1, i + 1 + Math.floor(rnd() * 4)); [o[i], o[j]] = [o[j], o[i]]; }
+    orders.push(o);
+  }
+  let best = null;
+  for (let i = 0; i < orders.length; i++) {
+    say(`Nesting… pass ${i + 1} of ${orders.length}`);
+    await new Promise((r) => setTimeout(r, 0));
+    const res = nestOnce(orders[i], rots);
+    if (!best || res.unplaced.length < best.unplaced.length || (res.unplaced.length === best.unplaced.length && res.length < best.length)) best = res;
+  }
+  for (const it of items) it.placed = false;
+  for (const p of best.placed) Object.assign(p.it, { placed: true, x: p.x, y: p.y, rot: p.rot });
+  selected = null;
+  refresh(); fitView();
+  say(best.unplaced.length ? `${best.unplaced.length} pieces did not fit (too wide, or past the max marker length).` : `Nested ${best.placed.length} pieces.`, best.unplaced.length > 0);
+}
+
+/* ============================== 4. METRICS ============================== */
+function metrics() {
+  const placed = state.items.filter((i) => i.placed);
+  let length = 0, area = 0;
+  const bad = new Set();
+  for (const it of placed) {
+    const s = itemShape(it);
+    length = Math.max(length, it.x + s.w);
+    area += s.area;
+    if (it.x < -0.5 || it.y < -0.5 || it.y + s.h > state.width + 0.5 || (state.maxLen > 0 && it.x + s.w > state.maxLen + 0.5)) bad.add(it.id);
+  }
+  let pairs = 0;
+  for (let i = 0; i < placed.length; i++) for (let j = i + 1; j < placed.length; j++) if (overlaps(placed[i], placed[j])) { bad.add(placed[i].id); bad.add(placed[j].id); pairs++; }
+  const used = length * state.width;
+  const perSize = {};
+  for (const it of state.items) { const c = perSize[it.size] || (perSize[it.size] = { placed: 0, total: 0 }); c.total++; if (it.placed) c.placed++; }
+  return { placed: placed.length, total: state.items.length, length, area, used, eff: used > 0 ? area / used : 0, bad, pairs, perSize };
+}
+
+/* ============================== 5. RENDERING ============================== */
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+const toUnit = (mm) => mm / UNIT[state.unit];
+const fmt = (mm) => `${toUnit(mm).toFixed(state.unit === 'in' ? 2 : 1)} ${state.unit}`;
+let lastMetrics = null;
+function draw() {
+  const dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
+  if (cv.width !== w * dpr || cv.height !== h * dpr) { cv.width = w * dpr; cv.height = h * dpr; }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  const m = lastMetrics || metrics();
+  const X = (mm) => view.ox + mm * view.s, Y = (mm) => view.oy + mm * view.s;
+  const bedLen = Math.max(state.maxLen || 0, m.length, state.width * 1.5);
+
+  // Fabric bed
+  ctx.fillStyle = '#fff'; ctx.fillRect(X(0), Y(0), bedLen * view.s, state.width * view.s);
+  // Grid: one line per display unit step (1 in or 10 cm lines grouped so they never get too dense)
+  const u = UNIT[state.unit];
+  let step = state.unit === 'in' ? u : u * 5;
+  while (step * view.s < 14) step *= 2;
+  ctx.strokeStyle = '#eef0f3'; ctx.lineWidth = 1; ctx.beginPath();
+  for (let x = 0; x <= bedLen; x += step) { ctx.moveTo(X(x), Y(0)); ctx.lineTo(X(x), Y(state.width)); }
+  for (let y = 0; y <= state.width; y += step) { ctx.moveTo(X(0), Y(y)); ctx.lineTo(X(bedLen), Y(y)); }
+  ctx.stroke();
+  // Width boundary (selvedges) and marker start
+  ctx.strokeStyle = '#1c2430'; ctx.lineWidth = 2; ctx.beginPath();
+  ctx.moveTo(X(0), Y(0)); ctx.lineTo(X(bedLen), Y(0)); ctx.moveTo(X(0), Y(state.width)); ctx.lineTo(X(bedLen), Y(state.width)); ctx.moveTo(X(0), Y(0)); ctx.lineTo(X(0), Y(state.width)); ctx.stroke();
+  // Max marker length and used length
+  const vline = (mm, color, text) => {
+    ctx.strokeStyle = color; ctx.setLineDash([6, 4]); ctx.beginPath(); ctx.moveTo(X(mm), Y(0) - 6); ctx.lineTo(X(mm), Y(state.width) + 6); ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle = color; ctx.font = '11px system-ui'; ctx.textAlign = 'left'; ctx.fillText(text, X(mm) + 4, Y(state.width) + 16);
+  };
+  if (state.maxLen > 0) vline(state.maxLen, '#dc2626', `max ${fmt(state.maxLen)}`);
+  if (m.length > 0) vline(m.length, '#2563eb', `used ${fmt(m.length)}`);
+
+  // Pieces
+  for (const it of state.items) {
+    if (!it.placed) continue;
+    const s = itemShape(it), type = typeOf(it), isBad = m.bad.has(it.id);
+    ctx.beginPath();
+    s.pts.forEach(([px, py], i) => (i ? ctx.lineTo(X(it.x + px), Y(it.y + py)) : ctx.moveTo(X(it.x + px), Y(it.y + py))));
+    ctx.closePath();
+    ctx.fillStyle = isBad ? 'rgba(220,38,38,.45)' : SIZE_COLOR[it.size];
+    ctx.fill();
+    ctx.lineWidth = it === selected ? 2.5 : 1; ctx.strokeStyle = isBad ? '#dc2626' : it === selected ? '#2563eb' : '#4b5563';
+    ctx.stroke();
+    const cx = X(it.x + s.w / 2), cy = Y(it.y + s.h / 2), pw = s.w * view.s, ph = s.h * view.s;
+    // Grain-line arrow: along the piece's own length, turned with the piece
+    if (pw > 26 || ph > 26) {
+      const a = it.rot * Math.PI / 180, half = Math.min(60, (Math.abs(Math.cos(a)) * pw + Math.abs(Math.sin(a)) * ph) * 0.3);
+      const dx = Math.cos(a) * half, dy = Math.sin(a) * half;
+      ctx.strokeStyle = '#374151'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(cx - dx, cy - dy + 9); ctx.lineTo(cx + dx, cy + dy + 9);
+      ctx.lineTo(cx + dx - 5 * Math.cos(a - 0.5), cy + dy + 9 - 5 * Math.sin(a - 0.5)); ctx.moveTo(cx + dx, cy + dy + 9); ctx.lineTo(cx + dx - 5 * Math.cos(a + 0.5), cy + dy + 9 - 5 * Math.sin(a + 0.5)); ctx.stroke();
+    }
+    if (pw > 34 && ph > 16) {
+      ctx.fillStyle = '#111827'; ctx.textAlign = 'center'; ctx.font = '600 11px system-ui';
+      ctx.fillText(`${type.name} ${it.size}`, cx, cy - 1, pw - 4);
+    }
+  }
+
+  // Rulers (top: length, left: width), drawn last so they stay readable
+  ctx.fillStyle = '#f8f9fb'; ctx.fillRect(0, 0, w, 22); ctx.fillRect(0, 0, 34, h);
+  ctx.strokeStyle = '#c9ced6'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(0, 22.5); ctx.lineTo(w, 22.5); ctx.moveTo(34.5, 0); ctx.lineTo(34.5, h); ctx.stroke();
+  let tick = state.unit === 'in' ? u : u * 10;
+  while (tick * view.s < 46) tick *= 2;
+  ctx.fillStyle = '#6b7686'; ctx.font = '10px system-ui'; ctx.textAlign = 'left';
+  for (let x = 0; X(x) < w; x += tick) if (X(x) > 34) { ctx.fillRect(X(x), 14, 1, 8); ctx.fillText(String(Math.round(toUnit(x))), X(x) + 3, 12); }
+  for (let y = 0; y <= state.width + 1 && Y(y) < h; y += tick) if (Y(y) > 22) { ctx.fillRect(26, Y(y), 8, 1); ctx.fillText(String(Math.round(toUnit(y))), 3, Y(y) + 11); }
+  ctx.fillStyle = '#f8f9fb'; ctx.fillRect(0, 0, 34, 22); ctx.fillStyle = '#6b7686'; ctx.fillText(state.unit, 8, 14);
+}
+function fitView() {
+  const m = metrics();
+  const len = Math.max(m.length, state.maxLen || 0, state.width * 1.5);
+  view.s = Math.max(0.01, Math.min((cv.clientWidth - 80) / len, (cv.clientHeight - 90) / state.width));
+  view.ox = 50; view.oy = 40;
+  draw();
+}
+
+/* ============================== 6. INTERACTION ============================== */
+const toWorld = (e) => { const r = cv.getBoundingClientRect(); return [(e.clientX - r.left - view.ox) / view.s, (e.clientY - r.top - view.oy) / view.s]; };
+function hit(wx, wy) {
+  for (let i = state.items.length - 1; i >= 0; i--) { const it = state.items[i]; if (it.placed && pointInPoly(wx, wy, worldPts(it))) return it; }
+  return null;
+}
+let drag = null;
+cv.addEventListener('pointerdown', (e) => {
+  cv.setPointerCapture(e.pointerId);
+  const [wx, wy] = toWorld(e);
+  const it = hit(wx, wy);
+  selected = it;
+  if (it) { state.items.push(state.items.splice(state.items.indexOf(it), 1)[0]); drag = { it, dx: wx - it.x, dy: wy - it.y }; }
+  else drag = { pan: true, sx: e.clientX, sy: e.clientY, ox: view.ox, oy: view.oy };
+  refresh(false);
+});
+cv.addEventListener('pointermove', (e) => {
+  if (!drag) { cv.style.cursor = hit(...toWorld(e)) ? 'grab' : 'default'; return; }
+  if (drag.pan) { view.ox = drag.ox + e.clientX - drag.sx; view.oy = drag.oy + e.clientY - drag.sy; return draw(); }
+  const [wx, wy] = toWorld(e), it = drag.it, s = itemShape(it);
+  let x = wx - drag.dx, y = wy - drag.dy;
+  if (state.snap) {
+    const g = state.unit === 'in' ? 25.4 / 4 : 5;                 // 1/4 in or 5 mm
+    x = Math.round(x / g) * g; y = Math.round(y / g) * g;
+    const near = 12 / view.s;                                      // snap to the fabric edges and the marker start
+    if (Math.abs(x) < near) x = 0;
+    if (Math.abs(y) < near) y = 0;
+    if (Math.abs(y + s.h - state.width) < near) y = state.width - s.h;
+  }
+  it.x = x; it.y = y;
+  refresh(false);                                                  // live marker length, efficiency and overlap warning
+});
+cv.addEventListener('pointerup', () => { drag = null; });
+cv.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const r = cv.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
+  zoomAt(mx, my, e.deltaY < 0 ? 1.15 : 1 / 1.15);
+}, { passive: false });
+function zoomAt(mx, my, k) {
+  const s = Math.max(0.01, Math.min(8, view.s * k));
+  view.ox = mx - (mx - view.ox) * (s / view.s); view.oy = my - (my - view.oy) * (s / view.s); view.s = s;
+  draw();
+}
+window.addEventListener('keydown', (e) => {
+  if (!selected || /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) return;
+  if (e.key === 'r' || e.key === 'R') {
+    // Next allowed rotation, keeping the piece centred where it is.
+    const rots = allowedRotations(), before = itemShape(selected);
+    const cx = selected.x + before.w / 2, cy = selected.y + before.h / 2;
+    selected.rot = rots[(rots.indexOf(selected.rot) + 1) % rots.length];
+    const after = itemShape(selected);
+    selected.x = cx - after.w / 2; selected.y = cy - after.h / 2;
+    if (rots.length === 1) say('The nesting rules allow no rotation.', true);
+    refresh(false);
+  } else if (e.key === 'Delete' || e.key === 'Backspace') { selected.placed = false; selected = null; refresh(); }
+});
+window.addEventListener('resize', draw);
+
+/* ============================== 7. UI PANELS ============================== */
+const $ = (id) => document.getElementById(id);
+let msgTimer = 0;
+function say(text, warn) { const m = $('msg'); m.textContent = text; m.hidden = false; m.className = warn ? 'warn' : ''; clearTimeout(msgTimer); msgTimer = setTimeout(() => (m.hidden = true), 3500); }
+
+/** Rebuild the list of physical pieces from the order, keeping what is already placed where possible. */
+function rebuildItems() {
+  const old = state.items; const out = [];
+  for (const t of state.types) for (const size of SIZES) {
+    const need = (state.qty[size] || 0) * (t.per || 0);
+    const have = old.filter((i) => i.type === t.id && i.size === size);
+    have.sort((a, b) => Number(b.placed) - Number(a.placed));
+    for (let n = 0; n < need; n++) out.push(have[n] || { id: nextId++, type: t.id, size, placed: false, x: 0, y: 0, rot: 0 });
+  }
+  state.items = out;
+  if (selected && !out.includes(selected)) selected = null;
+}
+function refresh(panels = true) {
+  lastMetrics = metrics();
+  const m = lastMetrics;
+  $('sWidth').textContent = fmt(state.width);
+  $('sLength').textContent = m.placed ? fmt(m.length) : '–';
+  $('sEff').textContent = m.placed ? `${(m.eff * 100).toFixed(1)}%` : '–';
+  $('sWaste').textContent = m.placed ? `${((1 - m.eff) * 100).toFixed(1)}%` : '–';
+  $('sPlaced').textContent = `${m.placed} / ${m.total}`;
+  $('sPlaced').className = m.total && m.placed === m.total ? 'good' : m.placed ? 'bad' : '';
+  $('sSizes').textContent = SIZES.filter((s) => m.perSize[s]).map((s) => `${s} ${m.perSize[s].placed}/${m.perSize[s].total}`).join('  ') || '–';
+  if (m.bad.size) say(m.pairs ? `${m.pairs} overlap${m.pairs === 1 ? '' : 's'}: pieces in red` : 'Pieces in red are outside the fabric', true);
+  if (panels) renderPieces(); else updateCounts();
+  draw();
+}
+function updateCounts() {
+  for (const t of state.types) {
+    const el = document.querySelector(`[data-count="${t.id}"]`); if (!el) continue;
+    const all = state.items.filter((i) => i.type === t.id), p = all.filter((i) => i.placed).length;
+    el.textContent = `${p}/${all.length}`; el.className = 'count' + (p < all.length ? ' short' : '');
+  }
+}
+function renderPieces() {
+  const body = $('pieces'); body.innerHTML = '';
+  for (const t of state.types) {
+    const tr = document.createElement('tr');
+    const dim = (v) => +toUnit(v).toFixed(2);
+    tr.innerHTML = `<td><input type="text" value="${t.name.replace(/"/g, '&quot;')}" data-f="name"></td>
+      <td><select data-f="shape">${Object.keys(PRESETS).concat(t.shape === 'custom' ? ['custom'] : []).map((s) => `<option ${s === t.shape ? 'selected' : ''}>${s}</option>`).join('')}</select></td>
+      <td><input type="number" step="any" min="0" value="${dim(t.L)}" data-f="L"></td>
+      <td><input type="number" step="any" min="0" value="${dim(t.W)}" data-f="W"></td>
+      <td><input type="number" step="1" min="0" value="${t.per}" data-f="per"></td>
+      <td class="act"><span data-count="${t.id}" class="count"></span> <button class="mini" data-f="place" title="Put one more on the fabric">+</button><button class="mini" data-f="del" title="Remove this piece type">×</button></td>`;
+    tr.addEventListener('change', (e) => {
+      const f = e.target.dataset.f, v = e.target.value;
+      if (f === 'name') t.name = v || 'Piece';
+      else if (f === 'shape') t.shape = v;
+      else if (f === 'per') t.per = Math.max(0, Math.round(+v || 0));
+      else if (f === 'L' || f === 'W') t[f] = Math.max(1, (+v || 0) * UNIT[state.unit]);
+      rebuildItems(); refresh();
+    });
+    tr.addEventListener('click', (e) => {
+      const f = e.target.dataset.f;
+      if (f === 'del') { state.types = state.types.filter((x) => x !== t); rebuildItems(); refresh(); }
+      if (f === 'place') {
+        const it = state.items.find((i) => i.type === t.id && !i.placed);
+        if (!it) return say('All of these are already on the fabric.');
+        const m = metrics();
+        Object.assign(it, { placed: true, rot: 0, x: m.placed ? m.length + state.gap : 0, y: 0 });
+        selected = it; refresh(false);
+      }
+    });
+    body.appendChild(tr);
+  }
+  updateCounts();
+}
+function renderSettings() {
+  $('unit').value = state.unit;
+  const set = (id, mm) => ($(id).value = +toUnit(mm).toFixed(3));
+  set('width', state.width); set('maxLen', state.maxLen); set('gap', state.gap);
+  $('rotation').value = state.rotation; $('grain').checked = state.grain; $('nap').checked = state.nap; $('snap').checked = state.snap;
+  $('style').value = state.style; $('grade').value = state.grade;
+  $('sizes').innerHTML = SIZES.map((s) => `<label style="color:#374151"><span style="border-bottom:3px solid ${SIZE_COLOR[s]}">${s}</span><input type="number" min="0" step="1" data-size="${s}" value="${state.qty[s] || 0}"></label>`).join('');
+}
+const num = (id) => Math.max(0, +$(id).value || 0);
+$('unit').addEventListener('change', (e) => { state.unit = e.target.value; renderSettings(); refresh(); });
+$('width').addEventListener('change', () => { state.width = Math.max(10, num('width') * UNIT[state.unit]); refresh(); fitView(); });
+$('maxLen').addEventListener('change', () => { state.maxLen = num('maxLen') * UNIT[state.unit]; refresh(); });
+$('gap').addEventListener('change', () => { state.gap = num('gap') * UNIT[state.unit]; refresh(); });
+$('rotation').addEventListener('change', (e) => { state.rotation = e.target.value; });
+$('grain').addEventListener('change', (e) => { state.grain = e.target.checked; });
+$('nap').addEventListener('change', (e) => { state.nap = e.target.checked; });
+$('snap').addEventListener('change', (e) => { state.snap = e.target.checked; });
+$('style').addEventListener('change', (e) => { state.style = e.target.value; });
+$('grade').addEventListener('change', () => { state.grade = +$('grade').value || 0; refresh(); });
+$('sizes').addEventListener('change', (e) => { state.qty[e.target.dataset.size] = Math.max(0, Math.round(+e.target.value || 0)); rebuildItems(); refresh(); });
+$('addPiece').addEventListener('click', () => { state.types.push({ id: nextId++, name: `Piece ${state.types.length + 1}`, shape: 'rect', L: 300, W: 200, per: 1 }); rebuildItems(); refresh(); });
+function addCustom(name, pts) {
+  const minX = Math.min(...pts.map((p) => p[0])), minY = Math.min(...pts.map((p) => p[1]));
+  const n = pts.map(([x, y]) => [x - minX, y - minY]);
+  const L = Math.max(...n.map((p) => p[0])), W = Math.max(...n.map((p) => p[1]));
+  if (n.length < 3 || L <= 0 || W <= 0) return false;
+  state.types.push({ id: nextId++, name, shape: 'custom', pts: n, L, W, L0: L, W0: W, per: 1 });
+  return true;
+}
+$('addPoly').addEventListener('click', () => {
+  const nums = ($('poly').value.match(/-?\d+(\.\d+)?/g) || []).map(Number), pts = [];
+  for (let i = 0; i + 1 < nums.length; i += 2) pts.push([nums[i] * UNIT[state.unit], nums[i + 1] * UNIT[state.unit]]);
+  if (!addCustom(`Custom ${state.types.length + 1}`, pts)) return say('Enter at least three points, like 0,0 30,0 30,12 0,12', true);
+  $('poly').value = ''; rebuildItems(); refresh();
+});
+$('nest').addEventListener('click', autoNest);
+$('clear').addEventListener('click', () => { for (const it of state.items) it.placed = false; selected = null; refresh(); });
+$('fit').addEventListener('click', fitView);
+$('zin').addEventListener('click', () => zoomAt(cv.clientWidth / 2, cv.clientHeight / 2, 1.3));
+$('zout').addEventListener('click', () => zoomAt(cv.clientWidth / 2, cv.clientHeight / 2, 1 / 1.3));
+/** Sample bulk order: a polo shirt, 12 garments over four sizes, on 60 in fabric. */
+$('sample').addEventListener('click', () => {
+  Object.assign(state, { unit: 'in', width: 60 * 25.4, maxLen: 0, gap: 3, rotation: '180', grain: true, nap: false, style: 'POLO-101', grade: 4, qty: { XS: 0, S: 2, M: 4, L: 4, XL: 2, XXL: 0 }, items: [] });
+  state.types = [
+    { id: nextId++, name: 'Front', shape: 'body', L: 740, W: 530, per: 1 },
+    { id: nextId++, name: 'Back', shape: 'body', L: 760, W: 530, per: 1 },
+    { id: nextId++, name: 'Sleeve', shape: 'sleeve', L: 260, W: 330, per: 2 },
+    { id: nextId++, name: 'Collar', shape: 'collar', L: 430, W: 90, per: 1 },
+    { id: nextId++, name: 'Placket', shape: 'rect', L: 200, W: 70, per: 2 },
+    { id: nextId++, name: 'Pocket', shape: 'pocket', L: 150, W: 130, per: 1 },
+  ];
+  rebuildItems(); renderSettings(); refresh(); fitView();
+  say('Sample loaded: press Auto-Nest / Pack.');
+});
+
+/* ============================== 8. IMPORT / EXPORT ============================== */
+function download(name, text, mime) { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type: mime })); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000); }
+const placedRows = () => state.items.filter((i) => i.placed).sort((a, b) => a.x - b.x || a.y - b.y).map((it, n) => ({ n: n + 1, it, type: typeOf(it), s: itemShape(it) }));
+$('expJson').addEventListener('click', () => {
+  const m = metrics();
+  const data = { app: 'marker-maker', version: 1, settings: { unit: state.unit, width: state.width, maxLen: state.maxLen, gap: state.gap, rotation: state.rotation, grain: state.grain, nap: state.nap, style: state.style, grade: state.grade }, qty: state.qty, types: state.types, items: state.items, metrics: { markerLengthMm: m.length, efficiency: m.eff, placed: m.placed, total: m.total } };
+  download('marker.json', JSON.stringify(data, null, 2), 'application/json');
+});
+$('expSvg').addEventListener('click', () => {
+  const m = metrics(), L = Math.max(m.length, 10), W = state.width;
+  const parts = placedRows().map(({ it, type, s }) => `<g><polygon points="${s.pts.map(([x, y]) => `${(it.x + x).toFixed(1)},${(it.y + y).toFixed(1)}`).join(' ')}" fill="${SIZE_COLOR[it.size]}" stroke="#333" stroke-width="1"/><text x="${(it.x + s.w / 2).toFixed(1)}" y="${(it.y + s.h / 2).toFixed(1)}" font-size="${Math.max(8, Math.min(28, s.h / 6)).toFixed(0)}" text-anchor="middle" font-family="sans-serif">${type.name} ${it.size}</text></g>`);
+  download('marker.svg', `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${L.toFixed(1)} ${W.toFixed(1)}" width="${L.toFixed(1)}mm" height="${W.toFixed(1)}mm"><rect width="${L.toFixed(1)}" height="${W.toFixed(1)}" fill="#fff" stroke="#000" stroke-width="2"/>${parts.join('')}</svg>`, 'image/svg+xml');
+});
+$('expCsv').addEventListener('click', () => {
+  const m = metrics(), u = state.unit, q = (v) => toUnit(v).toFixed(2);
+  const lines = [
+    `Style,${state.style}`, `Fabric width (${u}),${q(state.width)}`, `Marker length (${u}),${q(m.length)}`, `Efficiency %,${(m.eff * 100).toFixed(1)}`, `Wastage %,${((1 - m.eff) * 100).toFixed(1)}`, `Pieces placed,${m.placed} of ${m.total}`, '',
+    `#,Style,Piece,Size,X (${u}),Y (${u}),Rotation,Length (${u}),Width (${u})`,
+    ...placedRows().map(({ n, it, type, s }) => [n, state.style, type.name, it.size, q(it.x), q(it.y), it.rot, q(s.w), q(s.h)].join(',')),
+    '', 'Size,Placed,Ordered', ...SIZES.filter((s) => m.perSize[s]).map((s) => `${s},${m.perSize[s].placed},${m.perSize[s].total}`),
+  ];
+  download('cut-sheet.csv', lines.join('\n'), 'text/csv');
+});
+$('importBtn').addEventListener('click', () => $('importFile').click());
+$('importFile').addEventListener('change', async (e) => {
+  const file = e.target.files[0]; e.target.value = '';
+  if (!file) return;
+  const text = await file.text();
+  try {
+    if (/\.svg$/i.test(file.name)) {
+      // Every polygon, rect and path in the SVG becomes one piece type. SVG units are read as mm.
+      const host = document.createElement('div'); host.style.cssText = 'position:absolute;left:-9999px;visibility:hidden'; host.innerHTML = text; document.body.appendChild(host);
+      let n = 0;
+      host.querySelectorAll('polygon,polyline,rect,path').forEach((el) => {
+        const len = el.getTotalLength(), pts = [], steps = el.tagName === 'path' ? 48 : 0;
+        if (el.tagName === 'rect') { const b = el.getBBox(); pts.push([b.x, b.y], [b.x + b.width, b.y], [b.x + b.width, b.y + b.height], [b.x, b.y + b.height]); }
+        else if (steps) for (let i = 0; i < steps; i++) { const p = el.getPointAtLength(len * i / steps); pts.push([p.x, p.y]); }
+        else for (const p of el.points) pts.push([p.x, p.y]);
+        if (addCustom(el.id || `Shape ${++n}`, pts)) n++;
+      });
+      host.remove();
+      if (!n) throw new Error('no shapes');
+    } else {
+      const data = JSON.parse(text);
+      if (data.app === 'marker-maker') {            // a file exported from this page: restore everything
+        Object.assign(state, data.settings, { qty: data.qty, types: data.types, items: data.items });
+        nextId = Math.max(0, ...state.types.map((t) => t.id), ...state.items.map((i) => i.id)) + 1;
+      } else {                                       // [{name, points:[[x,y],...], qty}] in mm
+        for (const p of [].concat(data)) if (addCustom(p.name || 'Shape', p.points) && p.qty) state.types[state.types.length - 1].per = p.qty;
+      }
+    }
+    shapeCache.clear(); profileCache.clear();
+    rebuildItems(); renderSettings(); refresh(); fitView();
+    say(`Imported ${file.name}`);
+  } catch (err) { say('Could not read that file as marker JSON or SVG shapes.', true); }
+});
+
+/* ============================== START ============================== */
+renderSettings();
+$('sample').click();
+</script>
+</body>
+</html>
