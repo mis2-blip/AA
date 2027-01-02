@@ -78,6 +78,9 @@
   td.ok { color:var(--gap); } td.bad { color:var(--bad); font-weight:700; }
   details summary { cursor:pointer; color:var(--dim); font-size:12px; margin:8px 0 4px; }
   @media (max-width: 900px) { .wrap { grid-template-columns:1fr; } aside { border-right:0; border-bottom:1px solid var(--line); } .tiles { grid-template-columns:repeat(2, minmax(0,1fr)); } }
+  .pair { display:flex; gap:6px; align-items:center; }
+  .pair select { width:auto; }
+  .pair .num { width:80px; }
   .tile strong { font-size:20px; }
   textarea { width:100%; min-height:86px; font:12px/1.4 ui-monospace, Consolas, monospace; color:var(--text); background:#0f1318; border:1px solid var(--line); border-radius:5px; padding:6px; resize:vertical; }
   .box { border:1px solid #2f4a3c; border-radius:8px; padding:8px 10px 10px; margin-top:14px; background:#111a17; }
@@ -145,6 +148,9 @@ const state = {
   main: [], rib: [],     // editable copies of the pattern's pieces
   qty: { ...SAMPLE_ORDER },
   width: 1524,           // fabric width
+  availUnit: 'kg',      // how the fabric in hand is entered: 'kg', 'm' or 'yd'
+  availQty: 0,           // fabric in hand in that unit, 0 = not entered
+  gsm: 180,              // fabric weight, g per square metre (only used for kg)
   avail: 0,              // total fabric / roll length available, 0 = not entered
   maxPlies: 80,          // most plies in one spread
   table: 0,              // max table (layer) length, 0 = no limit
@@ -169,7 +175,16 @@ const K = () => (state.unit === 'in' ? 25.4 : 10);
 const toMm = (v) => v * K();
 const show = (mm) => +(mm / K()).toFixed(state.unit === 'in' ? 2 : 1);
 const fmt = (mm) => `${(mm / K()).toFixed(state.unit === 'in' ? 2 : 1)} ${state.unit}`;
-const bulk = (mm) => (state.unit === 'in' ? `${(mm / 914.4).toFixed(2)} yd` : `${(mm / 1000).toFixed(2)} m`);
+/** Fabric weight (kg) of a length of fabric at the current width and GSM. */
+const kgOf = (mm) => (mm / 1000) * (state.width / 1000) * state.gsm / 1000;
+const lenOf = (mm) => (state.availUnit === 'yd' ? `${(mm / 914.4).toFixed(2)} yd` : `${(mm / 1000).toFixed(2)} m`);
+const bulk = (mm) => (state.availUnit === 'kg' ? `${kgOf(mm).toFixed(2)} kg` : lenOf(mm));
+/** Turn "fabric you have" (kg, m or yd) into a length in mm. kg needs the width and the GSM. */
+function syncAvail() {
+  const q = state.availQty;
+  if (state.availUnit === 'kg') state.avail = state.gsm > 0 && state.width > 0 ? (q * 1e9) / (state.gsm * state.width) : 0;
+  else state.avail = q * (state.availUnit === 'yd' ? 914.4 : 1000);
+}
 const sumOf = (q) => SIZES.reduce((a, s) => a + (q[s] || 0), 0);
 const ratioText = (q) => SIZES.filter((s) => q[s] > 0).map((s) => `${s} × ${q[s]}`).join('  ');
 
@@ -585,9 +600,10 @@ function renderSide() {
 
     <h2>2. Your fabric</h2>
     <label class="row">Fabric width (${u}) ${num('width', state.width)}</label>
-    <label class="row">Fabric you have (${state.unit === 'in' ? 'yd' : 'm'}) <input class="num" id="avail" value="${+(state.avail / (state.unit === 'in' ? 914.4 : 1000)).toFixed(2)}" title="Total roll length you have. Leave 0 if fabric is not limited." /></label>
+    <label class="row">Fabric you have <span class="pair"><input class="num" id="availQty" value="${state.availQty}" title="Total fabric you have. Leave 0 if fabric is not limited." /> ${sel('availUnit', [['kg', 'kg'], ['m', 'meter'], ['yd', 'yard']], state.availUnit)}</span></label>
+    ${state.availUnit === 'kg' ? `<label class="row">Fabric GSM (g/m²) <input class="num" id="gsm" value="${state.gsm}" title="Fabric weight in grams per square meter. Needed to turn kg into length." /></label>` : ''}
     <label class="row">Table length (${u}, 0 = no limit) ${num('table', state.table, 'The longest layer your table can take')}</label>
-    <p class="hint">The plan is always <b>one lay</b>: one marker, all plies stacked and cut together. A few extra garments may be cut so every size is complete. Leave "Fabric you have" at 0 if fabric is not limited.</p>
+    <p class="hint">The plan is always <b>one lay</b>: one marker, all plies stacked and cut together. A few extra garments may be cut so every size is complete. Enter "Fabric you have" in kg (with GSM), meter or yard; leave it 0 if fabric is not limited.</p>
 
     <div class="btns">
       <button class="primary" id="run">Recommend Plan</button>
@@ -636,7 +652,7 @@ function renderOut() {
   $('tiles').innerHTML = lay1 ? `
     <div class="tile big"><span>Recommended layer length</span><strong>${fmt(lay1.layer)}</strong><small>${bulk(lay1.layer)} per ply · marker ${ratioText(lay1.ratio)}${f.lays[1] ? ` · then lay 2: ${fmt(f.lays[1].layer)}` : ''}</small></div>
     <div class="tile big"><span>Recommended plies</span><strong>${lay1.plies}</strong><small>${pliesText(lay1.plies, R.o.maxPlies)}${f.lays.slice(1).map((l, i) => ` · lay ${i + 2}: ${l.plies}`).join('')}</small></div>
-    <div class="tile ${R.shortage ? 'warn' : ''}"><span>Fabric required${state.avail > 0 ? ' / available' : ''}</span><strong>${bulk(f.fabric)}${state.avail > 0 ? ` / ${bulk(state.avail)}` : ''}</strong><small>${f.garments ? `${fmt(f.fabric / f.garments)} per garment` : ''}${state.avail > 0 ? ` · ${bulk(Math.max(0, state.avail - f.fabric))} spare` : ''}</small></div>
+    <div class="tile ${R.shortage ? 'warn' : ''}"><span>Fabric required${state.avail > 0 ? ' / available' : ''}</span><strong>${bulk(f.fabric)}${state.avail > 0 ? ` / ${bulk(state.avail)}` : ''}</strong><small>${state.availUnit === 'kg' ? `${lenOf(f.fabric)} · ` : ''}${f.garments ? `${fmt(f.fabric / f.garments)} per garment` : ''}${state.avail > 0 ? ` · ${bulk(Math.max(0, state.avail - f.fabric))} spare` : ''}</small></div>
     <div class="tile"><span>Utilization / wastage</span><strong>${pct(f.eff)} / ${pct(1 - f.eff)}</strong><small>${f.garments} of ${R.total} garments · ${f.pieces} pieces</small></div>`
     : '<div class="tile warn" style="grid-column:1/-1"><span>No plan</span><strong>Nothing can be cut</strong><small>See the message below.</small></div>';
 
@@ -732,19 +748,22 @@ $('side').addEventListener('change', (ev) => {
     else p[d.f] = Math.max(1, toMm(readNumber(t, show(p[d.f]))));
   }
   else if (['width', 'gap', 'endAllow', 'table'].includes(t.id)) state[t.id] = toMm(readNumber(t, show(state[t.id])));
-  else if (t.id === 'avail') state.avail = readNumber(t, 0) * (state.unit === 'in' ? 914.4 : 1000);
+  else if (t.id === 'availQty') state.availQty = readNumber(t, 0);
+  else if (t.id === 'availUnit') { state.availUnit = t.value; state.availQty = 0; renderSide(); }
+  else if (t.id === 'gsm') state.gsm = Math.max(1, readNumber(t, 180));
   else if (t.id === 'maxPlies') state.maxPlies = Math.max(1, Math.floor(readNumber(t, 80)));
   else if (t.id === 'step') state.step = Math.min(15, readNumber(t, 4));
   else if (t.id === 'ribFit') state.ribFit = t.checked;
   else if (t.id === 'shortMode' || t.id === 'shortRule') { state[t.id] = t.value; renderSide(); }
   else if (t.id === 'rules') state.rules = t.value;
+  syncAvail();
   stale();
 });
 $('side').addEventListener('click', (ev) => {
   const t = ev.target, d = t.dataset;
   if (t.id === 'run') { state.rules = $('rules').value; run(); }
-  else if (t.id === 'sample') { loadPattern('tee'); Object.assign(state, { qty: { ...SAMPLE_ORDER }, width: 1524, avail: 0, maxPlies: 80, table: 0, single: true, ribFit: true, rules: '' }); renderSide(); stale(); }
-  else if (t.id === 'reset') { loadPattern(state.pattern); SIZES.forEach((s) => (state.qty[s] = 0)); Object.assign(state, { avail: 0, maxPlies: 80, table: 0, single: true, gap: 5.08, endAllow: 25.4, ribFit: true, shortMode: 'ratio', rules: '' }); renderSide(); stale(); }
+  else if (t.id === 'sample') { loadPattern('tee'); Object.assign(state, { qty: { ...SAMPLE_ORDER }, width: 1524, avail: 0, availQty: 0, maxPlies: 80, table: 0, single: true, ribFit: true, rules: '' }); renderSide(); stale(); }
+  else if (t.id === 'reset') { loadPattern(state.pattern); SIZES.forEach((s) => (state.qty[s] = 0)); Object.assign(state, { avail: 0, availQty: 0, maxPlies: 80, table: 0, single: true, gap: 5.08, endAllow: 25.4, ribFit: true, shortMode: 'ratio', rules: '' }); renderSide(); stale(); }
   else if (t.id === 'addMain') { state.main.push({ name: 'New piece', shape: 'rect', l: 300, w: 200, per: 1 }); renderSide(); stale(); }
   else if (t.id === 'addRib') { state.rib.push({ name: 'New rib', l: 50, w: 300, per: 1 }); renderSide(); stale(); }
   else if (d.del) { state[d.del].splice(+d.i, 1); renderSide(); stale(); }
