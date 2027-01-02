@@ -88,13 +88,15 @@
   .lay .scroll { margin:0; border:0; border-radius:0 0 8px 8px; }
   ul.why { margin:6px 0; padding-left:18px; } ul.why li { margin:3px 0; }
   td.pick { color:var(--gap); font-weight:700; }
+  .msg.do { border-color:#2f4a3c; } .msg.do ol { margin:6px 0 0; padding-left:20px; } .msg.do li { margin:3px 0; font-size:15px; }
+  main details { margin:12px 0; } main details summary { font-size:13px; }
   #busy { color:var(--end); font-size:12px; }
 </style>
 </head>
 <body>
 <header>
   <h1>Cutting Plan</h1>
-  <span class="sub">Recommends the layer length and number of plies for an order, with rib gap-fit, shortage adjustment and custom rules</span>
+  <span class="sub">1. Enter garments per size · 2. Enter fabric width · 3. Press Recommend Plan</span>
   <span id="busy"></span>
 </header>
 <div class="wrap">
@@ -102,17 +104,17 @@
   <main>
     <div class="tiles" id="tiles"></div>
     <div id="msgs"></div>
-    <div id="why"></div>
+    <div id="todo"></div>
     <div id="lays"></div>
     <div class="legend">
       <span><i style="background:#3b82f6"></i>Main pieces (shade = size)</span>
       <span><i style="background:#34d399"></i>Rib fitted into a gap</span>
       <span><i style="background:#fbbf24"></i>Rib placed after the main pieces</span>
     </div>
-    <h2>What the adjustments changed</h2>
-    <div id="changes"></div>
     <h2>Size-wise summary (garments)</h2>
     <div id="summary"></div>
+    <details id="dWhy"><summary>Why this plan, and the other options</summary><div id="why"></div></details>
+    <details id="dChg"><summary>What the adjustments changed</summary><div id="changes"></div></details>
   </main>
 </div>
 
@@ -552,6 +554,10 @@ function drawLay(cv, lay, table) {
 const $ = (id) => document.getElementById(id);
 const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
+/* Which optional sections are open; kept so they stay open when the form is redrawn. */
+state.open = {};
+document.addEventListener('toggle', (ev) => { if (ev.target.id) state.open[ev.target.id] = ev.target.open; }, true);
+
 function renderSide() {
   const u = state.unit;
   const num = (id, mm, title) => `<input class="num" id="${id}" value="${show(mm)}" title="${title || ''}" inputmode="decimal" />`;
@@ -564,31 +570,16 @@ function renderSide() {
       <td><input data-k="${kind}" data-i="${i}" data-f="per" value="${p.per}" /></td>
       <td><button class="x" data-del="${kind}" data-i="${i}" title="Remove">×</button></td></tr>`).join('');
   $('side').innerHTML = `
-    <h2>1. Order and fabric</h2>
+    <h2>1. Your order</h2>
     <label class="row">Pattern ${sel('pattern', Object.entries(PATTERNS).map(([k, v]) => [k, v.label]), state.pattern)}</label>
-    <label class="row">Unit ${sel('unit', [['in', 'inch / yard'], ['cm', 'cm / metre']], u)}</label>
     <table><tr>${SIZES.map((s) => `<th style="text-align:center">${s}</th>`).join('')}</tr>
       <tr>${SIZES.map((s) => `<td><input data-qty="${s}" value="${state.qty[s] || 0}" inputmode="numeric" /></td>`).join('')}</tr></table>
-    <p class="hint">Garments per size. ${sumOf(state.qty)} garments in the order.</p>
+    <p class="hint">Garments per size. Total ${sumOf(state.qty)}.</p>
+
+    <h2>2. Your fabric</h2>
     <label class="row">Fabric width (${u}) ${num('width', state.width)}</label>
-    <label class="row">Fabric available (${state.unit === 'in' ? 'yd' : 'm'}, 0 = not set) <input class="num" id="avail" value="${+(state.avail / (state.unit === 'in' ? 914.4 : 1000)).toFixed(2)}" title="Total roll length you have. Leave 0 if fabric is not limited." /></label>
-
-    <h2>2. Limits</h2>
-    <label class="row">Max plies per spread <input class="num" id="maxPlies" value="${state.maxPlies}" title="How high the cutter can cut" /></label>
-    <label class="row">Max table length (${u}, 0 = no limit) ${num('table', state.table)}</label>
-    <label class="row">Blade / piece gap (${u}) ${num('gap', state.gap)}</label>
-    <label class="row">End allowance per ply (${u}) ${num('endAllow', state.endAllow)}</label>
-
-    <div class="box">
-      <h2>3. Custom rules and adjustments</h2>
-      <label class="row"><span><input type="checkbox" id="ribFit" ${state.ribFit ? 'checked' : ''} /> Fit ribs into empty spaces</span></label>
-      <label class="row">If fabric is short ${sel('shortMode', [['ratio', 'Minus by ratio'], ['pattern', 'Minus by pattern']], state.shortMode)}</label>
-      ${state.shortMode === 'pattern' ? `<label class="row">Take garments off ${sel('shortRule', [['largest', 'Largest size first'], ['smallest', 'Smallest size first']], state.shortRule)}</label>` : ''}
-      <p class="hint">${state.shortMode === 'ratio' ? 'By ratio: every size is cut back in proportion to its order.' : 'By pattern: one size is emptied before the next is touched.'} Used only when "Fabric available" is less than the plan needs.</p>
-      <label style="display:block;margin-top:6px">Custom rules (one per line)
-        <textarea id="rules" placeholder="max plies 40&#10;priority M, L&#10;extra 3%&#10;table 180&#10;one way&#10;ribs no turn&#10;no leftover">${esc(state.rules)}</textarea></label>
-      <div id="rulesOut"></div>
-    </div>
+    <label class="row">Fabric you have (${state.unit === 'in' ? 'yd' : 'm'}) <input class="num" id="avail" value="${+(state.avail / (state.unit === 'in' ? 914.4 : 1000)).toFixed(2)}" title="Total roll length you have. Leave 0 if fabric is not limited." /></label>
+    <p class="hint">Leave "Fabric you have" at 0 if fabric is not limited.</p>
 
     <div class="btns">
       <button class="primary" id="run">Recommend Plan</button>
@@ -596,7 +587,25 @@ function renderSide() {
       <button id="reset">Reset</button>
     </div>
 
-    <details><summary>Pattern pieces (size M, ${u})</summary>
+    <details id="dMore" ${state.open.dMore ? 'open' : ''}><summary>More settings (optional)</summary>
+      <label class="row">Unit ${sel('unit', [['in', 'inch / yard'], ['cm', 'cm / metre']], u)}</label>
+      <label class="row">Max plies per spread <input class="num" id="maxPlies" value="${state.maxPlies}" title="How high the cutter can cut" /></label>
+      <label class="row">Max table length (${u}, 0 = no limit) ${num('table', state.table)}</label>
+      <label class="row">Blade / piece gap (${u}) ${num('gap', state.gap)}</label>
+      <label class="row">End allowance per ply (${u}) ${num('endAllow', state.endAllow)}</label>
+      <div class="box">
+        <h2>Custom rules and adjustments</h2>
+        <label class="row"><span><input type="checkbox" id="ribFit" ${state.ribFit ? 'checked' : ''} /> Fit ribs into empty spaces</span></label>
+        <label class="row">If fabric is short ${sel('shortMode', [['ratio', 'Minus by ratio'], ['pattern', 'Minus by pattern']], state.shortMode)}</label>
+        ${state.shortMode === 'pattern' ? `<label class="row">Take garments off ${sel('shortRule', [['largest', 'Largest size first'], ['smallest', 'Smallest size first']], state.shortRule)}</label>` : ''}
+        <p class="hint">${state.shortMode === 'ratio' ? 'By ratio: every size is cut back in proportion to its order.' : 'By pattern: one size is emptied before the next is touched.'}</p>
+        <label style="display:block;margin-top:6px">Custom rules (one per line)
+          <textarea id="rules" placeholder="max plies 40&#10;priority M, L&#10;extra 3%&#10;table 180&#10;one way&#10;ribs no turn&#10;no leftover">${esc(state.rules)}</textarea></label>
+        <div id="rulesOut"></div>
+      </div>
+    </details>
+
+    <details id="dPieces" ${state.open.dPieces ? 'open' : ''}><summary>Pattern pieces (size M, ${u})</summary>
       <h2><span class="badge main">MAIN</span>Main pieces</h2>
       <table><tr><th>Name</th><th>Shape</th><th>Length</th><th>Width</th><th>Per gmt</th><th></th></tr>${pieceRows(state.main, 'main')}</table>
       <div class="btns" style="margin-top:6px"><button id="addMain">+ Main piece</button></div>
@@ -607,7 +616,7 @@ function renderSide() {
     </details>`;
 }
 
-const pliesText = (plies, max) => { const k = Math.ceil(plies / max); return k > 1 ? `${plies} plies (${k} spreads of up to ${max})` : `${plies} plies`; };
+const pliesText = (plies, max) => { const k = Math.ceil(plies / max); return k > 1 ? `${plies} plies (${k} spreads of up to ${max})` : `${plies} ${plies === 1 ? 'ply' : 'plies'}`; };
 
 function renderOut() {
   const R = state.result, f = R.fin, lay1 = f.lays[0];
@@ -636,6 +645,9 @@ function renderOut() {
   if (lay1 && rem.length) msgs.push(`<div class="msg bad">Still to cut after this plan: ${rem.map((s) => `${s} ${f.remaining[s]}`).join(', ')}. They need one more small lay.</div>`);
   $('msgs').innerHTML = msgs.join('');
 
+  // What to do, in plain steps.
+  $('todo').innerHTML = lay1 ? `<div class="msg do"><b>What to do</b><ol>${f.lays.map((l) => `<li>Spread <b>${pliesText(l.plies, R.o.maxPlies)}</b>, each <b>${fmt(l.layer)}</b> long. One ply holds ${ratioText(l.ratio)}.</li>`).join('')}</ol></div>` : '';
+
   // Why this plan.
   if (lay1) {
     const g1 = sumOf(lay1.ratio), odd = f.odd || 0, why = [];
@@ -648,7 +660,7 @@ function renderOut() {
     const opts = f.options || [];
     const table = opts.length > 1 ? `<table><tr><th>Option</th><th>Marker</th><th>Plies</th><th>Layer length</th><th>Odd garments</th><th>Not cut</th><th>Total fabric</th><th>Utilization</th></tr>
       ${[...opts].sort((a, b) => a.fabric - b.fabric).sort((a, b) => a.left - b.left).map((op) => { const pick = op.lays[0] === lay1; return `<tr><td class="${pick ? 'pick' : ''}">${pick ? '✓ Recommended' : 'Other'}</td><td>${ratioText(op.lays[0].ratio)}</td><td>${op.lays[0].plies}</td><td>${fmt(op.lays[0].layer)}</td><td>${op.odd}</td><td>${op.left}</td><td>${bulk(op.fabric)}</td><td>${pct(op.eff)}</td></tr>`; }).join('')}</table>` : '';
-    $('why').innerHTML = `<div class="msg"><b>Why this plan</b><ul class="why">${why.map((t) => `<li>${t}</li>`).join('')}</ul>${table}</div>`;
+    $('why').innerHTML = `<div class="msg"><ul class="why">${why.map((t) => `<li>${t}</li>`).join('')}</ul>${table}</div>`;
   } else $('why').innerHTML = '';
 
   // Marker drawings, one per lay.
