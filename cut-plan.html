@@ -147,7 +147,8 @@ const state = {
   width: 1524,           // fabric width
   avail: 0,              // total fabric / roll length available, 0 = not entered
   maxPlies: 80,          // most plies in one spread
-  table: 6096,           // max table (layer) length, 0 = no limit
+  table: 0,              // max table (layer) length, 0 = no limit
+  single: true,          // one lay only: every ply carries the same marker, all plies stacked and cut together
   gap: 5.08,             // blade gap between pieces and to the edges
   endAllow: 25.4,        // allowance added to the marker at the layer ends
   step: 4,               // size step, % per size from M
@@ -394,6 +395,9 @@ function parseRules(text) {
  * what is left over goes to a smaller follow-up lay (at most four lays in all). With the
  * "no leftover" rule that second lay rounds its plies up, so nothing remains.
  * A quick area estimate ranks the options; the best few are packed for real.
+ * With o.single there is one lay only: one marker that holds every ordered
+ * size, repeated on every ply; plies are rounded up, so a few extra garments
+ * may be cut.
  * Returns { lays: [{ ratio, plies, layer, pk }], remaining, options }.
  */
 function plan(qty, o, depth = 0) {
@@ -408,8 +412,8 @@ function plan(qty, o, depth = 0) {
   for (let P = 1; P <= maxQ; P++) {
     const r = {}, lo = {};
     let plies = P;
-    if ((o.roundUp && depth >= 1) || depth >= 3) {
-      // Last lay (or the "no leftover" rule): every size still open is in the marker and plies are
+    if (o.single || (o.roundUp && depth >= 1) || depth >= 3) {
+      // One lay only, the last lay, or the "no leftover" rule: every size still open is in the marker and plies are
       // rounded up until all of them are covered, so the order is always finished (a few extra garments).
       SIZES.forEach((s) => { const q = qty[s] || 0; r[s] = q > 0 ? Math.max(1, Math.round(q / P)) : 0; });
       plies = Math.max(...sizes.map((s) => Math.ceil(qty[s] / r[s])));
@@ -428,15 +432,15 @@ function plan(qty, o, depth = 0) {
   const options = [];
   let packs = 0;
   for (const c of cands) {
-    if (options.length >= (o.quick ? 1 : 3) || packs >= 8) break;                // quick = a fast first answer while searching
+    if (options.length >= (o.quick ? 1 : o.single ? 5 : 3) || packs >= 10) break;                // quick = a fast first answer while searching
     const pk = pack(c.r, o, o.quick ? 3 : 6); packs++;
     if (pk.lost) continue;                                                       // does not fit the table after all
-    const rest = depth < 3 && sumOf(c.lo) ? plan(c.lo, o, depth + 1) : { lays: [], remaining: c.lo };
+    const rest = !o.single && depth < 3 && sumOf(c.lo) ? plan(c.lo, o, depth + 1) : { lays: [], remaining: c.lo };
     const lays = [{ ratio: c.r, plies: c.P, layer: pk.layer, pk }, ...rest.lays];
     options.push({ lays, remaining: rest.remaining, ...totals(lays), left: sumOf(rest.remaining), odd: sumOf(c.lo) });
   }
   if (!options.length) return none;
-  const best = [...options].sort((a, b) => a.left - b.left || a.fabric - b.fabric)[0];
+  const best = [...options].sort((a, b) => a.left - b.left || a.fabric - b.fabric)[0];   // extra garments cost fabric, so the least fabric also keeps overcut low
   return { ...best, options };
 }
 /** Fabric, garments, pieces and efficiency of a list of lays. */
@@ -482,7 +486,7 @@ function recommend() {
   const rules = parseRules(state.rules);
   const order = {}; SIZES.forEach((s) => (order[s] = Math.max(0, Math.floor(state.qty[s] || 0))));
   const areas = garmentAreas();
-  const plain = { areas, maxPlies: state.maxPlies, table: state.table, ribFit: false, oneWay: false, ribTurn: true, roundUp: false };
+  const plain = { areas, maxPlies: state.maxPlies, table: state.table, ribFit: false, oneWay: false, ribTurn: true, roundUp: false, single: state.single };
   const o = { ...plain, ribFit: state.ribFit, maxPlies: rules.maxPlies || state.maxPlies, table: rules.table || state.table, oneWay: rules.oneWay, ribTurn: rules.ribTurn, roundUp: rules.roundUp };
   const target = {}; SIZES.forEach((s) => (target[s] = Math.ceil(order[s] * (1 + rules.extra / 100))));
   const total = sumOf(target);
@@ -579,7 +583,9 @@ function renderSide() {
     <h2>2. Your fabric</h2>
     <label class="row">Fabric width (${u}) ${num('width', state.width)}</label>
     <label class="row">Fabric you have (${state.unit === 'in' ? 'yd' : 'm'}) <input class="num" id="avail" value="${+(state.avail / (state.unit === 'in' ? 914.4 : 1000)).toFixed(2)}" title="Total roll length you have. Leave 0 if fabric is not limited." /></label>
-    <p class="hint">Leave "Fabric you have" at 0 if fabric is not limited.</p>
+    <label class="row">Table length (${u}, 0 = no limit) ${num('table', state.table, 'The longest layer your table can take')}</label>
+    <label class="row"><span><input type="checkbox" id="single" ${state.single ? 'checked' : ''} /> One lay only (all plies stacked, same marker)</span></label>
+    <p class="hint">${state.single ? 'All plies are stacked and cut together. A few extra garments may be cut so every size is complete.' : 'The order is cut exactly, in two or more separate lays.'} Leave "Fabric you have" at 0 if fabric is not limited.</p>
 
     <div class="btns">
       <button class="primary" id="run">Recommend Plan</button>
@@ -590,7 +596,6 @@ function renderSide() {
     <details id="dMore" ${state.open.dMore ? 'open' : ''}><summary>More settings (optional)</summary>
       <label class="row">Unit ${sel('unit', [['in', 'inch / yard'], ['cm', 'cm / metre']], u)}</label>
       <label class="row">Max plies per spread <input class="num" id="maxPlies" value="${state.maxPlies}" title="How high the cutter can cut" /></label>
-      <label class="row">Max table length (${u}, 0 = no limit) ${num('table', state.table)}</label>
       <label class="row">Blade / piece gap (${u}) ${num('gap', state.gap)}</label>
       <label class="row">End allowance per ply (${u}) ${num('endAllow', state.endAllow)}</label>
       <div class="box">
@@ -641,6 +646,11 @@ function renderOut() {
     const off = SIZES.filter((s) => R.target[s] - R.final[s] > 0).map((s) => `${s} −${R.target[s] - R.final[s]}`).join(', ');
     msgs.push(`<div class="msg bad">Fabric is short: the full order needs ${bulk(R.full.fabric)}, available is ${bulk(state.avail)} (short by ${bulk(R.full.fabric - state.avail)}). Minus ${state.shortMode === 'ratio' ? 'by ratio' : 'by pattern'}: ${R.minus} garment(s) taken off (${off}).${f.garments ? ` The plan now needs ${bulk(f.fabric)} and fits.` : ' Not even one garment fits the fabric available.'}</div>`);
   }
+  const extra = SIZES.filter((s) => lay1 && f.covered[s] > R.final[s]).map((s) => `${s} +${f.covered[s] - R.final[s]}`);
+  const extraN = lay1 ? f.garments - sumOf(R.final) : 0;
+  if (state.single && extraN > 0) msgs.push(extraN > sumOf(R.final) * 0.08
+    ? `<div class="msg bad">One lay wastes a lot here: ${extraN} extra garments (${extra.join(', ')}). ${R.o.table > 0 ? `The ${fmt(R.o.table)} table is too short for a marker that matches the order. Use a longer table length, or` : 'To avoid it,'} untick "One lay only" to cut the exact order in two or more lays.</div>`
+    : `<div class="msg">One lay cuts ${extraN} extra garment${extraN > 1 ? 's' : ''} so every size is complete: ${extra.join(', ')}. To cut the exact order instead, untick "One lay only" (it then needs two or more lays).</div>`);
   const rem = SIZES.filter((s) => (f.remaining[s] || 0) > 0);
   if (lay1 && rem.length) msgs.push(`<div class="msg bad">Still to cut after this plan: ${rem.map((s) => `${s} ${f.remaining[s]}`).join(', ')}. They need one more small lay.</div>`);
   $('msgs').innerHTML = msgs.join('');
@@ -654,7 +664,8 @@ function renderOut() {
     why.push(`The marker holds <b>${g1} garment${g1 > 1 ? 's' : ''}</b> (${ratioText(lay1.ratio)}): ${R.o.table > 0 ? `the mix that uses the ${fmt(R.o.table)} table best` : 'a long marker'}. More garments in one marker interlock better, so less cloth is wasted.`);
     why.push(`<b>${lay1.plies} plies</b> of it give ${SIZES.filter((s) => lay1.ratio[s]).map((s) => `${s} ${lay1.ratio[s] * lay1.plies}`).join(', ')}.${lay1.plies > R.o.maxPlies ? ` That is more than ${R.o.maxPlies} plies, so spread it ${Math.ceil(lay1.plies / R.o.maxPlies)} times with the same marker.` : ''}`);
     const over = SIZES.filter((s) => f.covered[s] > R.final[s]).map((s) => `${s} +${f.covered[s] - R.final[s]}`);
-    if (!odd) why.push('The order divides exactly into full plies: <b>no odd garments</b> are left.');
+    if (R.o.single) why.push(over.length ? `One marker on every ply cannot match every size exactly, so plies are rounded up: extra ${over.join(', ')}.` : 'The order divides exactly into full plies: <b>no odd garments</b> are left.');
+    else if (!odd) why.push('The order divides exactly into full plies: <b>no odd garments</b> are left.');
     else if (f.lays[1]) why.push(`After the full plies <b>${odd} odd garment${odd > 1 ? 's' : ''}</b> remain. They go to ${f.lays.slice(1).map((l, i) => `lay ${i + 2}: ${ratioText(l.ratio)} × ${l.plies} plies, ${fmt(l.layer)} long`).join('; and ')}.${over.length ? ` Plies are rounded up there so nothing is left over; this overcuts ${over.join(', ')}.` : ''}`);
     why.push(`End allowance is paid once per ply (${fmt(state.endAllow)} × ${f.plies} plies = ${bulk(state.endAllow * f.plies)}), so fewer, longer plies save fabric.`);
     const opts = f.options || [];
@@ -664,7 +675,7 @@ function renderOut() {
   } else $('why').innerHTML = '';
 
   // Marker drawings, one per lay.
-  $('lays').innerHTML = f.lays.map((l, i) => `<div class="lay"><div class="head"><b>Lay ${i + 1}</b> ${ratioText(l.ratio)} · ${pliesText(l.plies, R.o.maxPlies)} · layer ${fmt(l.layer)} · fabric ${bulk(l.layer * l.plies)}</div><div class="scroll"><canvas id="cv${i}"></canvas></div></div>`).join('');
+  $('lays').innerHTML = f.lays.map((l, i) => `<div class="lay"><div class="head"><b>${f.lays.length > 1 ? `Lay ${i + 1}` : 'Marker (every ply)'}</b> ${ratioText(l.ratio)} · ${pliesText(l.plies, R.o.maxPlies)} · layer ${fmt(l.layer)} · fabric ${bulk(l.layer * l.plies)}</div><div class="scroll"><canvas id="cv${i}"></canvas></div></div>`).join('');
   f.lays.forEach((l, i) => drawLay($(`cv${i}`), l, R.o.table));
 
   // What the adjustment section changed: plain plan vs final plan.
@@ -697,12 +708,15 @@ function renderOut() {
 
 /** Runs the plan after the page has had a chance to show "Calculating". */
 function run() {
-  $('busy').textContent = 'Calculating…';
+  $('busy').textContent = 'Calculating…'; document.querySelector('main').style.opacity = '1';
   setTimeout(() => { try { recommend(); renderOut(); $('busy').textContent = ''; } catch (e) { $('busy').textContent = 'Error: ' + e.message; throw e; } }, 20);
 }
 function readNumber(el, fallback) { const v = parseFloat(String(el.value).replace(',', '.')); return Number.isFinite(v) && v >= 0 ? v : fallback; }
 
-/* One listener for the whole side panel: every change re-runs the plan. */
+/** Inputs changed: the plan on screen is old until Recommend Plan is pressed again. */
+function stale() { $('busy').textContent = state.result ? 'Inputs changed. Press Recommend Plan to update.' : ''; document.querySelector('main').style.opacity = state.result ? '0.45' : '1'; }
+
+/* One listener for the whole side panel. A change only stores the value; the plan is made by the button. */
 $('side').addEventListener('change', (ev) => {
   const t = ev.target, d = t.dataset;
   if (t.id === 'pattern') { loadPattern(t.value); renderSide(); }
@@ -719,23 +733,24 @@ $('side').addEventListener('change', (ev) => {
   else if (t.id === 'maxPlies') state.maxPlies = Math.max(1, Math.floor(readNumber(t, 80)));
   else if (t.id === 'step') state.step = Math.min(15, readNumber(t, 4));
   else if (t.id === 'ribFit') state.ribFit = t.checked;
+  else if (t.id === 'single') { state.single = t.checked; renderSide(); }
   else if (t.id === 'shortMode' || t.id === 'shortRule') { state[t.id] = t.value; renderSide(); }
   else if (t.id === 'rules') state.rules = t.value;
-  run();
+  stale();
 });
 $('side').addEventListener('click', (ev) => {
   const t = ev.target, d = t.dataset;
   if (t.id === 'run') { state.rules = $('rules').value; run(); }
-  else if (t.id === 'sample') { loadPattern('tee'); Object.assign(state, { qty: { ...SAMPLE_ORDER }, width: 1524, avail: 0, maxPlies: 80, table: 6096, ribFit: true, rules: '' }); renderSide(); run(); }
-  else if (t.id === 'reset') { loadPattern(state.pattern); SIZES.forEach((s) => (state.qty[s] = 0)); Object.assign(state, { avail: 0, maxPlies: 80, table: 6096, gap: 5.08, endAllow: 25.4, ribFit: true, shortMode: 'ratio', rules: '' }); renderSide(); run(); }
-  else if (t.id === 'addMain') { state.main.push({ name: 'New piece', shape: 'rect', l: 300, w: 200, per: 1 }); renderSide(); run(); }
-  else if (t.id === 'addRib') { state.rib.push({ name: 'New rib', l: 50, w: 300, per: 1 }); renderSide(); run(); }
-  else if (d.del) { state[d.del].splice(+d.i, 1); renderSide(); run(); }
+  else if (t.id === 'sample') { loadPattern('tee'); Object.assign(state, { qty: { ...SAMPLE_ORDER }, width: 1524, avail: 0, maxPlies: 80, table: 0, single: true, ribFit: true, rules: '' }); renderSide(); stale(); }
+  else if (t.id === 'reset') { loadPattern(state.pattern); SIZES.forEach((s) => (state.qty[s] = 0)); Object.assign(state, { avail: 0, maxPlies: 80, table: 0, single: true, gap: 5.08, endAllow: 25.4, ribFit: true, shortMode: 'ratio', rules: '' }); renderSide(); stale(); }
+  else if (t.id === 'addMain') { state.main.push({ name: 'New piece', shape: 'rect', l: 300, w: 200, per: 1 }); renderSide(); stale(); }
+  else if (t.id === 'addRib') { state.rib.push({ name: 'New rib', l: 50, w: 300, per: 1 }); renderSide(); stale(); }
+  else if (d.del) { state[d.del].splice(+d.i, 1); renderSide(); stale(); }
 });
 
 loadPattern('tee');
 renderSide();
-run();
+$('tiles').innerHTML = '<div class="tile" style="grid-column:1/-1"><span>No plan yet</span><strong>Enter your order, then press Recommend Plan</strong><small>Nothing is calculated until you press the button.</small></div>';
 </script>
 </body>
 </html>
