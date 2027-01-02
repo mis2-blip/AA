@@ -138,6 +138,12 @@ const PATTERNS = {
   sweat: { label: 'Sweatshirt', main: [
       { name: 'Front', shape: 'body', l: 680, w: 580, per: 1 }, { name: 'Back', shape: 'body', l: 700, w: 580, per: 1 }, { name: 'Sleeve', shape: 'sleeve', l: 600, w: 460, per: 2 }],
     rib: [{ name: 'Neck rib', l: 50, w: 480, per: 1 }, { name: 'Cuff rib', l: 80, w: 220, per: 2 }, { name: 'Hem rib', l: 80, w: 1000, per: 1 }] },
+  shirt: { label: 'Shirt (full sleeve)', main: [
+      { name: 'Back', shape: 'body', l: 780, w: 560, per: 1 }, { name: 'Front', shape: 'body', l: 780, w: 300, per: 2 }, { name: 'Sleeve', shape: 'sleeve', l: 620, w: 440, per: 2 }, { name: 'Yoke', shape: 'rect', l: 120, w: 480, per: 2 }],
+    rib: [{ name: 'Collar', l: 70, w: 460, per: 2 }, { name: 'Collar stand', l: 40, w: 440, per: 2 }, { name: 'Cuff', l: 70, w: 260, per: 4 }, { name: 'Pocket', l: 150, w: 130, per: 1 }] },
+  shirtHalf: { label: 'Shirt (half sleeve)', main: [
+      { name: 'Back', shape: 'body', l: 780, w: 560, per: 1 }, { name: 'Front', shape: 'body', l: 780, w: 300, per: 2 }, { name: 'Sleeve', shape: 'sleeve', l: 260, w: 440, per: 2 }, { name: 'Yoke', shape: 'rect', l: 120, w: 480, per: 2 }],
+    rib: [{ name: 'Collar', l: 70, w: 460, per: 2 }, { name: 'Collar stand', l: 40, w: 440, per: 2 }, { name: 'Pocket', l: 150, w: 130, per: 1 }] },
   custom: { label: 'Custom (main + rib pieces)', main: [{ name: 'Panel', shape: 'rect', l: 500, w: 400, per: 1 }], rib: [{ name: 'Rib', l: 50, w: 400, per: 1 }] },
 };
 const SAMPLE_ORDER = { XS: 0, S: 30, M: 60, L: 60, XL: 30, XXL: 12 };
