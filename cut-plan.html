@@ -148,7 +148,7 @@ const state = {
   avail: 0,              // total fabric / roll length available, 0 = not entered
   maxPlies: 80,          // most plies in one spread
   table: 0,              // max table (layer) length, 0 = no limit
-  single: true,          // one lay only: every ply carries the same marker, all plies stacked and cut together
+  single: true,          // always one lay: every ply carries the same marker, all plies stacked and cut together
   gap: 5.08,             // blade gap between pieces and to the edges
   endAllow: 25.4,        // allowance added to the marker at the layer ends
   step: 4,               // size step, % per size from M
@@ -490,8 +490,11 @@ function recommend() {
   const o = { ...plain, ribFit: state.ribFit, maxPlies: rules.maxPlies || state.maxPlies, table: rules.table || state.table, oneWay: rules.oneWay, ribTurn: rules.ribTurn, roundUp: rules.roundUp };
   const target = {}; SIZES.forEach((s) => (target[s] = Math.ceil(order[s] * (1 + rules.extra / 100))));
   const total = sumOf(target);
+  let full = plan(target, o);                                      // what the whole (adjusted) order needs
+  // One lay must hold every size. If that marker is longer than the table, show the plan anyway and say so.
+  let tableShort = 0;
+  if (!full.lays.length && o.table > 0 && total > 0) { tableShort = o.table; o.table = 0; plain.table = 0; full = plan(target, o); }
   const before = plan(order, plain);
-  const full = plan(target, o);                                    // what the whole (adjusted) order needs
   let fin = full, final = { ...target }, minus = 0, shortage = false;
   if (state.avail > 0 && full.fabric > state.avail + 1e-6) {
     shortage = true;
@@ -522,7 +525,7 @@ function recommend() {
   if (!fin.covered) Object.assign(fin, totals(fin.lays));
   if (!before.covered) Object.assign(before, totals(before.lays));
   if (!full.covered) Object.assign(full, totals(full.lays));
-  state.result = { rules, order, target, final, minus, shortage, before, full, fin, o, total };
+  state.result = { rules, order, target, final, minus, shortage, before, full, fin, o, total, tableShort };
 }
 
 /* ============================== 5 RENDERING ============================== */
@@ -584,8 +587,7 @@ function renderSide() {
     <label class="row">Fabric width (${u}) ${num('width', state.width)}</label>
     <label class="row">Fabric you have (${state.unit === 'in' ? 'yd' : 'm'}) <input class="num" id="avail" value="${+(state.avail / (state.unit === 'in' ? 914.4 : 1000)).toFixed(2)}" title="Total roll length you have. Leave 0 if fabric is not limited." /></label>
     <label class="row">Table length (${u}, 0 = no limit) ${num('table', state.table, 'The longest layer your table can take')}</label>
-    <label class="row"><span><input type="checkbox" id="single" ${state.single ? 'checked' : ''} /> One lay only (all plies stacked, same marker)</span></label>
-    <p class="hint">${state.single ? 'All plies are stacked and cut together. A few extra garments may be cut so every size is complete.' : 'The order is cut exactly, in two or more separate lays.'} Leave "Fabric you have" at 0 if fabric is not limited.</p>
+    <p class="hint">The plan is always <b>one lay</b>: one marker, all plies stacked and cut together. A few extra garments may be cut so every size is complete. Leave "Fabric you have" at 0 if fabric is not limited.</p>
 
     <div class="btns">
       <button class="primary" id="run">Recommend Plan</button>
@@ -641,7 +643,8 @@ function renderOut() {
   // Messages.
   const msgs = [];
   if (!R.total) msgs.push('<div class="msg">Enter garment quantities, then press Recommend Plan.</div>');
-  else if (!lay1 && !R.shortage) msgs.push(`<div class="msg bad">Not even one garment fits: check the fabric width (${fmt(state.width)}) and the table length (${R.o.table > 0 ? fmt(R.o.table) : 'no limit'}) against the piece sizes.</div>`);
+  if (R.tableShort && lay1) msgs.push(`<div class="msg bad">Your table (${fmt(R.tableShort)}) is too short for one lay that holds every size. The plan below ignores the table length: its layer is ${fmt(lay1.layer)} long. Use a longer table, or cut fewer sizes together.</div>`);
+  if (!R.total) {} else if (!lay1 && !R.shortage) msgs.push(`<div class="msg bad">Not even one garment fits: check the fabric width (${fmt(state.width)}) and the table length (${R.o.table > 0 ? fmt(R.o.table) : 'no limit'}) against the piece sizes.</div>`);
   if (R.shortage) {
     const off = SIZES.filter((s) => R.target[s] - R.final[s] > 0).map((s) => `${s} −${R.target[s] - R.final[s]}`).join(', ');
     msgs.push(`<div class="msg bad">Fabric is short: the full order needs ${bulk(R.full.fabric)}, available is ${bulk(state.avail)} (short by ${bulk(R.full.fabric - state.avail)}). Minus ${state.shortMode === 'ratio' ? 'by ratio' : 'by pattern'}: ${R.minus} garment(s) taken off (${off}).${f.garments ? ` The plan now needs ${bulk(f.fabric)} and fits.` : ' Not even one garment fits the fabric available.'}</div>`);
@@ -649,8 +652,8 @@ function renderOut() {
   const extra = SIZES.filter((s) => lay1 && f.covered[s] > R.final[s]).map((s) => `${s} +${f.covered[s] - R.final[s]}`);
   const extraN = lay1 ? f.garments - sumOf(R.final) : 0;
   if (state.single && extraN > 0) msgs.push(extraN > sumOf(R.final) * 0.08
-    ? `<div class="msg bad">One lay wastes a lot here: ${extraN} extra garments (${extra.join(', ')}). ${R.o.table > 0 ? `The ${fmt(R.o.table)} table is too short for a marker that matches the order. Use a longer table length, or` : 'To avoid it,'} untick "One lay only" to cut the exact order in two or more lays.</div>`
-    : `<div class="msg">One lay cuts ${extraN} extra garment${extraN > 1 ? 's' : ''} so every size is complete: ${extra.join(', ')}. To cut the exact order instead, untick "One lay only" (it then needs two or more lays).</div>`);
+    ? `<div class="msg bad">One lay wastes a lot here: ${extraN} extra garments (${extra.join(', ')}). ${R.o.table > 0 ? `The ${fmt(R.o.table)} table is too short for a marker that matches the order. Enter a longer table length so more garments fit one marker.` : ''}</div>`
+    : `<div class="msg">One lay cuts ${extraN} extra garment${extraN > 1 ? 's' : ''} so every size is complete: ${extra.join(', ')}. One marker on every ply cannot match every size exactly.</div>`);
   const rem = SIZES.filter((s) => (f.remaining[s] || 0) > 0);
   if (lay1 && rem.length) msgs.push(`<div class="msg bad">Still to cut after this plan: ${rem.map((s) => `${s} ${f.remaining[s]}`).join(', ')}. They need one more small lay.</div>`);
   $('msgs').innerHTML = msgs.join('');
@@ -733,7 +736,6 @@ $('side').addEventListener('change', (ev) => {
   else if (t.id === 'maxPlies') state.maxPlies = Math.max(1, Math.floor(readNumber(t, 80)));
   else if (t.id === 'step') state.step = Math.min(15, readNumber(t, 4));
   else if (t.id === 'ribFit') state.ribFit = t.checked;
-  else if (t.id === 'single') { state.single = t.checked; renderSide(); }
   else if (t.id === 'shortMode' || t.id === 'shortRule') { state[t.id] = t.value; renderSide(); }
   else if (t.id === 'rules') state.rules = t.value;
   stale();
